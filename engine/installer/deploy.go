@@ -47,6 +47,13 @@ func Deploy(ctx context.Context, spec DeploySpec, progress Progress) error {
 	if err != nil {
 		return err
 	}
+	if target.dev() != nil {
+		// Dev apps run a folder, not an image: a deploy recreates the container.
+		if spec.NewImage != "" {
+			return fmt.Errorf("%s is a dev app: it runs %s, not an image", spec.Slug, target.dev().Dir)
+		}
+		return redeployDev(ctx, target, progress)
+	}
 
 	image := spec.NewImage
 	if image == "" {
@@ -216,6 +223,15 @@ func (t *deployTarget) color() string {
 		return s.Singles[t.slug].LiveColor
 	}
 	return s.Groups[t.slug].Apps[t.groupApp].LiveColor
+}
+
+// dev returns the app's dev spec, or nil for an image app.
+func (t *deployTarget) dev() *state.DevSpec {
+	s, _ := state.Load()
+	if t.kind == "single" {
+		return s.Singles[t.slug].Dev
+	}
+	return s.Groups[t.slug].Apps[t.groupApp].Dev
 }
 
 func (t *deployTarget) db() *state.DB {

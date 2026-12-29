@@ -32,8 +32,30 @@ var appActions = []appAction{
 	{"remove", "remove", "Stop and remove the app and its resources"},
 }
 
+// devAppActions are the actions for a dev app, which runs a folder: no image
+// to change and no image updates, but its container can be recreated, its
+// dependencies reinstalled, and its page opened.
+var devAppActions = []appAction{
+	{"deploy", "recreate", "Recreate the container with the current env (keeps node_modules)"},
+	{"reinstall", "reinstall deps", "Delete node_modules and install every dependency again"},
+	{"open", "open in browser", "Open the app's https://… URL"},
+	{"restart", "restart", "Restart the running container"},
+	{"logs", "logs", "Open container log stream (exits with q)"},
+	{"env-config", "env / config", "View, edit, import or roll back environment variables"},
+	{"hostnames", "hostnames", "Add, remove or redirect this app's domains"},
+	{"remove", "remove", "Stop and remove the app (its folder is never touched)"},
+}
+
+// actionsFor returns the action list for an app: dev apps get their own.
+func actionsFor(slug string) []appAction {
+	if lookupDev(slug) != nil {
+		return devAppActions
+	}
+	return appActions
+}
+
 // renderAppActionModal renders a centred app-actions modal over the given content.
-func renderAppActionModal(content string, cursor int, slug string, width, height int) string {
+func renderAppActionModal(content string, actions []appAction, cursor int, slug string, width, height int) string {
 	const modalW = 52
 	const padH = 2
 	innerW := modalW - 2
@@ -64,7 +86,7 @@ func renderAppActionModal(content string, cursor int, slug string, width, height
 	rows = append(rows, top)
 	rows = append(rows, mutedStyle.Render("│")+strings.Repeat(" ", innerW)+mutedStyle.Render("│"))
 
-	for i, a := range appActions {
+	for i, a := range actions {
 		circle := lipgloss.NewStyle().Foreground(colAccent).Render("○")
 		var nameStr string
 		if i == cursor {
@@ -84,7 +106,7 @@ func renderAppActionModal(content string, cursor int, slug string, width, height
 	rows = append(rows, mutedStyle.Render("│")+strings.Repeat(" ", innerW)+mutedStyle.Render("│"))
 	rows = append(rows, mutedStyle.Render("├"+strings.Repeat("─", innerW)+"┤"))
 
-	desc := appActions[cursor].desc
+	desc := actions[cursor].desc
 	maxDesc := innerW - 2
 	if len([]rune(desc)) > maxDesc {
 		desc = string([]rune(desc)[:maxDesc])

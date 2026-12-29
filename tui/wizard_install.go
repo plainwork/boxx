@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/plainwork/boxx/engine/devapp"
 	"github.com/plainwork/boxx/engine/envfile"
 	"github.com/plainwork/boxx/engine/hostnames"
 	"github.com/plainwork/boxx/engine/installer"
@@ -29,6 +31,7 @@ const (
 // installWizard drives both single and group install flows.
 //
 // Steps for single: 1=image, 2=host, 3=db, 4=env-file, 5=confirm, running.
+// A folder typed at step 1 makes a dev app, which adds stepDev after it.
 // Steps for group : 1=host, 2=db,   3=apps, 4=env-file, 5=confirm, running.
 // Steps for add   : 1=group,         3=apps, 4=env-file, 5=confirm, running.
 type installWizard struct {
@@ -36,7 +39,7 @@ type installWizard struct {
 	kind wizardKind
 
 	// shared inputs
-	image   textinput.Model // single only
+	image   textinput.Model // single only: an image, or a folder for a dev app
 	host    textinput.Model
 	envFile textinput.Model // step 4 for both flows
 
@@ -46,6 +49,16 @@ type installWizard struct {
 	groupApps  []installer.GroupApp
 
 	dbIdx int
+
+	// dev app (single): set when step 1 was a folder; edited at stepDev
+	dev      *state.DevSpec
+	devCmd   textinput.Model
+	devPort  textinput.Model
+	devImage textinput.Model
+	devErr   string // folder or dev-settings error, also used by group app rows
+
+	// folders matching a tab completion, listed under the input
+	completions []string
 
 	// kindGroupAdd: the installed groups to pick from, and the chosen one
 	addGroups   []state.Group
@@ -71,6 +84,9 @@ type installWizard struct {
 
 var dbChoices = []string{"none", "mysql", "postgres"}
 
+// stepDev is the single flow's dev-settings step, between image and host.
+const stepDev = 10
+
 func newInstallWizard(kind wizardKind) installWizard {
 	mk := func(placeholder string) textinput.Model {
 		ti := textinput.New()
@@ -86,7 +102,12 @@ func newInstallWizard(kind wizardKind) installWizard {
 		groupImage: mk("ghcr.io/acme/myapp:latest"),
 		groupPath:  mk("/admin"),
 		envFile:    mk("/tmp/myapp.env  (leave blank to skip)"),
+		devCmd:     mk("bun install && exec bun run dev"),
+		devPort:    mk("3000"),
+		devImage:   mk("oven/bun:1"),
 	}
+	w.image.Placeholder = "ghcr.io/acme/myapp:latest  or  ~/Development/myapp"
+	w.groupImage.Placeholder = "ghcr.io/acme/myapp:latest  or  ~/Development/myapp"
 	w.step = 1
 	switch kind {
 	case kindSingle:
@@ -144,9 +165,16 @@ func (w installWizard) Update(msg tea.Msg) (installWizard, tea.Cmd) {
 	if w.kind == kindSingle {
 		switch w.step {
 		case 1:
+			if k, ok := msg.(tea.KeyMsg); ok && k.String() == "tab" {
+				w.image, w.completions, _ = completeFolder(w.image)
+				return w, nil
+			}
+			w.completions = nil
 			var cmd tea.Cmd
 			w.image, cmd = w.image.Update(msg)
 			return w, cmd
+		case stepDev:
+			return w.devKey(msg)
 		case 2:
 			var cmd tea.Cmd
 			w.host, cmd = w.host.Update(msg)
@@ -184,6 +212,18 @@ func (w installWizard) Update(msg tea.Msg) (installWizard, tea.Cmd) {
 		case 3:
 			// editing image OR path; tab cycles focus
 			if k, ok := msg.(tea.KeyMsg); ok {
+				if k.String() == "tab" && w.groupImage.Focused() {
+					// A path still being typed completes; a finished one
+					// (or an image) moves on to the path field.
+					v := w.groupImage.Value()
+					if devapp.LooksLikePath(v) && !strings.HasSuffix(v, "/") {
+						var done bool
+						if w.groupImage, w.completions, done = completeFolder(w.groupImage); done {
+							return w, nil
+						}
+					}
+				}
+				w.completions = nil
 				switch k.String() {
 				case "tab", "shift+tab":
 					if w.groupImage.Focused() {
@@ -219,6 +259,98 @@ func (w installWizard) Update(msg tea.Msg) (installWizard, tea.Cmd) {
 	return w, nil
 }
 
+// devKey edits the dev-settings fields; tab cycles command → port → image.
+func (w installWizard) devKey(msg tea.Msg) (installWizard, tea.Cmd) {
+	fields := []*textinput.Model{&w.devCmd, &w.devPort, &w.devImage}
+	cur := 0
+	for i, f := range fields {
+		if f.Focused() {
+			cur = i
+		}
+	}
+	if k, ok := msg.(tea.KeyMsg); ok && (k.String() == "tab" || k.String() == "shift+tab") {
+		next := (cur + 1) % len(fields)
+		if k.String() == "shift+tab" {
+			next = (cur + len(fields) - 1) % len(fields)
+		}
+		fields[cur].Blur()
+		fields[next].Focus()
+		return w, textinput.Blink
+	}
+	var cmd tea.Cmd
+	*fields[cur], cmd = fields[cur].Update(msg)
+	return w, cmd
+}
+
+// startDev turns the folder typed at step 1 into a dev app and fills the
+// dev-settings step with what boxx detected.
+func (w installWizard) startDev(folder string) (installWizard, bool) {
+	w.devErr = ""
+	d := &state.DevSpec{Dir: folder}
+	if err := installer.PrepareDev(d); err != nil {
+		w.devErr = err.Error()
+		return w, false
+	}
+	w.dev = d
+	w.devCmd.SetValue(d.Cmd)
+	w.devPort.SetValue(strconv.Itoa(d.Port))
+	w.devImage.SetValue(d.Image)
+	if strings.TrimSpace(w.host.Value()) == "" {
+		w.host.SetValue(installer.DevHostname(installer.DevSlug(d.Dir)))
+	}
+	return w, true
+}
+
+// applyDev reads the dev-settings fields back into the dev spec.
+func (w installWizard) applyDev() (installWizard, bool) {
+	w.devErr = ""
+	port, err := strconv.Atoi(strings.TrimSpace(w.devPort.Value()))
+	if err != nil || port < 1 || port > 65535 {
+		w.devErr = "port must be a number from 1 to 65535"
+		return w, false
+	}
+	cmd, img := strings.TrimSpace(w.devCmd.Value()), strings.TrimSpace(w.devImage.Value())
+	if cmd == "" || img == "" {
+		w.devErr = "command and runtime image are required"
+		return w, false
+	}
+	d := *w.dev
+	d.Cmd, d.Port, d.Image = cmd, port, img
+	w.dev = &d
+	return w, true
+}
+
+// completeFolder tab-completes a folder path in ti, like a shell: as far as
+// the matching folders agree. It returns the updated input, the folders to
+// list when several match, and whether it did anything.
+func completeFolder(ti textinput.Model) (textinput.Model, []string, bool) {
+	v := ti.Value()
+	if !devapp.LooksLikePath(v) {
+		return ti, nil, false
+	}
+	out, names := devapp.CompletePath(v)
+	if out != v {
+		ti.SetValue(out)
+		ti.CursorEnd()
+	}
+	return ti, names, out != v || len(names) > 0
+}
+
+// completionList renders the folders a tab completion matched.
+func (w installWizard) completionList() string {
+	if len(w.completions) == 0 {
+		return ""
+	}
+	const max = 12
+	names := w.completions
+	more := ""
+	if len(names) > max {
+		more = fmt.Sprintf("  +%d more", len(names)-max)
+		names = names[:max]
+	}
+	return "\n" + mutedStyle.Render(strings.Join(names, "  ")+more)
+}
+
 func (w installWizard) dbKey(msg tea.Msg) installWizard {
 	if k, ok := msg.(tea.KeyMsg); ok {
 		switch k.String() {
@@ -244,7 +376,18 @@ func (w installWizard) commitGroupApp() installWizard {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	w.groupApps = append(w.groupApps, installer.GroupApp{Image: img, Path: p})
+	w.devErr = ""
+	app := installer.GroupApp{Image: img, Path: p}
+	if devapp.LooksLikePath(img) {
+		// A folder makes a dev app with the detected runtime and command.
+		d := &state.DevSpec{Dir: img}
+		if err := installer.PrepareDev(d); err != nil {
+			w.devErr = err.Error()
+			return w
+		}
+		app = installer.GroupApp{Dev: d, Path: p}
+	}
+	w.groupApps = append(w.groupApps, app)
 	w.groupImage.SetValue("")
 	w.groupPath.SetValue("")
 	w.groupImage.Focus()
@@ -256,13 +399,36 @@ func (w installWizard) advance() (installWizard, tea.Cmd) {
 	if w.kind == kindSingle {
 		switch w.step {
 		case 1:
-			if strings.TrimSpace(w.image.Value()) == "" {
+			v := strings.TrimSpace(w.image.Value())
+			if v == "" {
 				return w, nil
+			}
+			w.dev = nil
+			if devapp.LooksLikePath(v) {
+				nw, ok := w.startDev(v)
+				if !ok {
+					return nw, nil
+				}
+				nw.step = stepDev
+				nw.image.Blur()
+				nw.devCmd.Focus()
+				return nw, textinput.Blink
 			}
 			w.step = 2
 			w.image.Blur()
 			w.host.Focus()
 			return w, textinput.Blink
+		case stepDev:
+			nw, ok := w.applyDev()
+			if !ok {
+				return nw, nil
+			}
+			nw.step = 2
+			nw.devCmd.Blur()
+			nw.devPort.Blur()
+			nw.devImage.Blur()
+			nw.host.Focus()
+			return nw, textinput.Blink
 		case 2:
 			nw, ok := w.checkHosts()
 			if !ok {
@@ -289,7 +455,11 @@ func (w installWizard) advance() (installWizard, tea.Cmd) {
 			if db == "none" {
 				db = ""
 			}
-			return w, runInstallSingle(w.image.Value(), w.primary, w.aliases, db, w.envVars)
+			image := w.image.Value()
+			if w.dev != nil {
+				image = ""
+			}
+			return w, runInstallSingle(image, w.dev, w.primary, w.aliases, db, w.envVars)
 		}
 	} else {
 		switch w.step {
@@ -352,7 +522,7 @@ func (w installWizard) advance() (installWizard, tea.Cmd) {
 			}
 			apps := make([]installer.GroupApp, len(w.groupApps))
 			for i, a := range w.groupApps {
-				apps[i] = installer.GroupApp{Image: a.Image, Path: a.Path, Env: w.envVars}
+				apps[i] = installer.GroupApp{Image: a.Image, Dev: a.Dev, Path: a.Path, Env: w.envVars}
 			}
 			if w.kind == kindGroupAdd {
 				return w, runAddGroupApps(w.addGroup, apps)
@@ -382,6 +552,9 @@ func (w installWizard) checkHosts() (installWizard, bool) {
 		return w, false
 	}
 	self := hostnames.Owner{Slug: util.Slugify(w.image.Value())}
+	if w.dev != nil {
+		self = hostnames.Owner{Slug: installer.DevSlug(w.dev.Dir)}
+	}
 	if w.kind == kindGroup {
 		self = hostnames.Owner{Group: true, Slug: util.Slugify(fields[0])}
 	}
@@ -449,10 +622,22 @@ func (w installWizard) viewStep() string {
 	if w.kind == kindSingle {
 		switch w.step {
 		case 1:
-			return labelStyle.Render("Container image") + "\n" +
-				inputBox(w.image, true) + "\n\n" +
-				hint("[enter] next   [esc] cancel")
+			return labelStyle.Render("Container image or project folder") + "\n" +
+				mutedStyle.Render("A folder (/…, ~/…, ./…) makes a dev app: its dev command runs with hot reload.") + "\n\n" +
+				inputBox(w.image, true) + w.completionList() + errLine(w.devErr) + "\n\n" +
+				hint("[tab] complete folder   [enter] next   [esc] cancel")
+		case stepDev:
+			return labelStyle.Render("Dev app") + "  " + mutedStyle.Render(w.dev.Dir) + "\n" +
+				mutedStyle.Render("Detected from the folder; the server gets $PORT and runs in /app.") + "\n\n" +
+				labelStyle.Render("Command") + "\n" + inputBox(w.devCmd, w.devCmd.Focused()) + "\n" +
+				labelStyle.Render("Port") + "\n" + inputBox(w.devPort, w.devPort.Focused()) + "\n" +
+				labelStyle.Render("Runtime image") + "\n" + inputBox(w.devImage, w.devImage.Focused()) +
+				errLine(w.devErr) + "\n\n" +
+				hint("[tab] switch field   [enter] next   [esc] cancel")
 		case 2:
+			if w.dev != nil {
+				return w.viewHostStep("Hostnames (.localhost works without DNS)")
+			}
 			return w.viewHostStep("Public hostnames")
 		case 3:
 			return labelStyle.Render("Database") + "\n\n" +
@@ -466,8 +651,15 @@ func (w installWizard) viewStep() string {
 			if w.envVars != nil {
 				envLine = kv("env", fmt.Sprintf("%d var(s) from %s", len(w.envVars), w.envFile.Value()))
 			}
+			source := kv("image", w.image.Value())
+			if w.dev != nil {
+				source = kv("folder", w.dev.Dir) +
+					kv("run", w.dev.Cmd) +
+					kv("port", strconv.Itoa(w.dev.Port)) +
+					kv("in", w.dev.Image)
+			}
 			return labelStyle.Render("Confirm") + "\n\n" +
-				kv("image", w.image.Value()) +
+				source +
 				w.hostKV() +
 				kv("db", db) +
 				envLine + "\n" +
@@ -511,7 +703,7 @@ func (w installWizard) viewStep() string {
 			db := dbChoices[w.dbIdx]
 			rows := ""
 			for i, a := range w.groupApps {
-				rows += fmt.Sprintf("  %d. %s  %s\n", i+1, bodyStyle.Render(a.Path), mutedStyle.Render(a.Image))
+				rows += fmt.Sprintf("  %d. %s  %s\n", i+1, bodyStyle.Render(a.Path), mutedStyle.Render(appSource(a.Image, a.Dev)))
 			}
 			envLine := ""
 			if w.envVars != nil {
@@ -534,26 +726,42 @@ func (w installWizard) viewStep() string {
 func (w installWizard) viewGroupApps(label, next string) string {
 	existing := ""
 	for _, a := range w.addExisting {
-		existing += fmt.Sprintf("  · %s  %s\n", mutedStyle.Render(a.Path), mutedStyle.Render(a.Image))
+		existing += fmt.Sprintf("  · %s  %s\n", mutedStyle.Render(a.Path), mutedStyle.Render(appSource(a.Image, a.Dev)))
 	}
 	rows := w.groupAppRows(w.groupApps)
 	if len(w.groupApps) == 0 {
 		rows = mutedStyle.Render("  (no apps yet — fill image + path and press [ctrl+a])\n")
 	}
 	return labelStyle.Render(label) + "\n" + existing + rows + "\n" +
-		labelStyle.Render("Image") + "\n" +
-		inputBox(w.groupImage, w.groupImage.Focused()) + "\n" +
+		labelStyle.Render("Image or project folder") + "\n" +
+		inputBox(w.groupImage, w.groupImage.Focused()) + w.completionList() + "\n" +
 		labelStyle.Render("Path") + "\n" +
-		inputBox(w.groupPath, w.groupPath.Focused()) + "\n\n" +
-		hint("[tab] switch field   [ctrl+a] add app   [ctrl+d] remove last   "+next+"   [esc] cancel")
+		inputBox(w.groupPath, w.groupPath.Focused()) + errLine(w.devErr) + "\n\n" +
+		hint("[tab] complete folder / switch field   [ctrl+a] add app   [ctrl+d] remove last   "+next+"   [esc] cancel")
 }
 
 func (w installWizard) groupAppRows(apps []installer.GroupApp) string {
 	rows := ""
 	for i, a := range apps {
-		rows += fmt.Sprintf("  %d. %s  %s\n", i+1, bodyStyle.Render(a.Path), mutedStyle.Render(a.Image))
+		rows += fmt.Sprintf("  %d. %s  %s\n", i+1, bodyStyle.Render(a.Path), mutedStyle.Render(appSource(a.Image, a.Dev)))
 	}
 	return rows
+}
+
+// appSource is what an app runs, for wizard lists: its image, or "dev <folder>".
+func appSource(image string, dev *state.DevSpec) string {
+	if dev != nil {
+		return "dev " + dev.Dir
+	}
+	return image
+}
+
+// errLine renders an error under an input, or nothing.
+func errLine(err string) string {
+	if err == "" {
+		return ""
+	}
+	return "\n" + badStyle.Render("✗ "+err)
 }
 
 // viewGroupPick lists the installed groups for the "app in a group" flow.
@@ -643,12 +851,13 @@ func dbPicker(idx int) string {
 
 type installLogMsg string
 
-func runInstallSingle(image, host string, aliases []state.Host, dbEngine string, env map[string]string) tea.Cmd {
+func runInstallSingle(image string, dev *state.DevSpec, host string, aliases []state.Host, dbEngine string, env map[string]string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		_, err := installer.InstallSingle(ctx, installer.SingleSpec{
 			Image:    image,
+			Dev:      dev,
 			Hostname: host,
 			Aliases:  aliases,
 			DBEngine: dbEngine,

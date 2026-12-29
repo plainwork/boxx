@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -94,6 +95,7 @@ type model struct {
 	logCmd          *exec.Cmd        // running docker logs process
 	logSlug         string           // slug whose logs are being shown
 	logScroll       int              // 0 = pinned to newest, >0 = lines scrolled up
+	listScroll      int              // first app-list line shown on the dashboard
 	appSettingsCursor    int    // cursor within per-app settings screen
 	appSettingsActiveMode string // currently saved update mode for the open app
 	appEnvConfigCursor   int    // cursor within per-app env-config screen
@@ -168,7 +170,18 @@ func hostInfoCmd() tea.Cmd {
 	}
 }
 
+// Update handles msg, then scrolls the dashboard's app list so the selection
+// stays in view.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	if nm, ok := next.(model); ok && nm.height > 0 {
+		nm.listScroll = followCursor(nm.dashView(), nm.listScroll, nm.height-2)
+		return nm, cmd
+	}
+	return next, cmd
+}
+
+func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -426,7 +439,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "escape", "esc":
 				m.screen = screenDashboard
 			case "j", "down":
-				if m.appActionCursor < len(appActions)-1 {
+				if m.appActionCursor < len(actionsFor(m.appActionSlug))-1 {
 					m.appActionCursor++
 				}
 			case "k", "up":
@@ -434,10 +447,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.appActionCursor--
 				}
 			case "enter":
-				switch appActions[m.appActionCursor].key {
+				switch actionsFor(m.appActionSlug)[m.appActionCursor].key {
 				case "deploy":
 					slug := m.appActionSlug
+					if lookupDev(slug) != nil {
+						return m, m.startOp("recreating "+slug+"…", deployCmd(slug))
+					}
 					return m, m.startOp("deploying "+slug+"…", deployCmd(slug))
+				case "reinstall":
+					slug := m.appActionSlug
+					return m, m.startOp("reinstalling "+slug+" dependencies…", reinstallCmd(slug))
+				case "open":
+					url := appURL(m.appActionSlug)
+					m.screen = screenDashboard
+					if err := openURL(url); err != nil {
+						m.setFlash(badStyle.Render("open: ") + err.Error())
+					} else {
+						m.setFlash(okStyle.Render("✓ opened ") + url)
+					}
+					return m, nil
 				case "change-image":
 					m.appActionImage.SetValue("")
 					m.appActionImage.Placeholder = lookupCurrentImage(m.appActionSlug)
@@ -799,31 +827,31 @@ func (m model) View() string {
 		box := panelStyle.Width(wizW).Render(m.wizard.View(wizW - 4))
 		content = lipgloss.Place(m.width, contentH, lipgloss.Center, lipgloss.Center, box)
 	case screenModal:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
 		content = renderActionModal(dash, m.actionCursor, m.width, contentH)
 	case screenAppModal:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
-		content = renderAppActionModal(dash, m.appActionCursor, m.appActionSlug, m.width, contentH)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
+		content = renderAppActionModal(dash, actionsFor(m.appActionSlug), m.appActionCursor, m.appActionSlug, m.width, contentH)
 	case screenAppModalImage:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
 		content = renderAppImageModal(dash, m.appActionImage, m.appActionSlug, m.width, contentH)
 	case screenLoading:
 		content = renderLoadingModal(m.loadingFrame, m.loadingLabel, m.loadingStep, m.width, contentH)
 	case screenLogs, screenOpsLog:
 		content = renderLogsScreen(m.logLines, m.logSlug, m.logScroll, m.width, contentH)
 	case screenAppSettings:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
 		content = renderAppSettingsModal(dash, m.appActionSlug, m.appSettingsCursor, m.width, contentH, m.appSettingsActiveMode)
 	case screenAppEnvConfig:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
 		content = renderAppEnvConfigModal(dash, m.appActionSlug, m.appEnvConfigCursor, m.width, contentH)
 	case screenAppHosts:
 		content = renderAppHostsModal(m.hosts, m.width, contentH)
 	case screenNewApp:
-		dash := renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		dash := renderDashboard(m.dashView(), m.listScroll, contentH)
 		content = renderNewAppModal(dash, m.newAppCursor, m.width, contentH)
 	default:
-		content = renderDashboard(m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, contentH, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap)
+		content = renderDashboard(m.dashView(), m.listScroll, contentH)
 	}
 
 	if m.screen == screenLogs || m.screen == screenOpsLog {
@@ -910,6 +938,8 @@ func applyOpResult(m model, msg opResultMsg) model {
 		m.setFlash(okStyle.Render("✓ installed: ") + msg.slug)
 	case "restart":
 		m.setFlash(okStyle.Render("✓ restarted: ") + msg.slug)
+	case "reinstall":
+		m.setFlash(okStyle.Render("✓ reinstalled dependencies: ") + msg.slug)
 	case "remove":
 		m.setFlash(okStyle.Render("✓ removed: ") + msg.slug)
 	case "logs":
@@ -935,6 +965,15 @@ func deployWithImageCmd(slug, newImage string) tea.Cmd {
 		defer cancel()
 		err := installer.Deploy(ctx, installer.DeploySpec{Slug: slug, NewImage: newImage}, progressSend())
 		return opResultMsg{slug: slug, op: "deploy", err: err}
+	}
+}
+
+func reinstallCmd(slug string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		err := installer.Reinstall(ctx, slug, progressSend())
+		return opResultMsg{slug: slug, op: "reinstall", err: err}
 	}
 }
 
@@ -1191,6 +1230,46 @@ func lookupUpdateMode(slug string) state.UpdateMode {
 		return a.UpdatePolicy.Mode
 	}
 	return state.UpdateModeNotify
+}
+
+// lookupDev returns the dev spec for a slug ("single-slug" or
+// "group-slug/app-slug"), or nil when it is an image app.
+func lookupDev(slug string) *state.DevSpec {
+	s, err := state.Load()
+	if err != nil {
+		return nil
+	}
+	if gSlug, aSlug, ok := strings.Cut(slug, "/"); ok {
+		return s.Groups[gSlug].Apps[aSlug].Dev
+	}
+	return s.Singles[slug].Dev
+}
+
+// appURL is the https URL an app answers on: its primary hostname, plus the
+// app's path inside a group.
+func appURL(slug string) string {
+	s, err := state.Load()
+	if err != nil {
+		return ""
+	}
+	if gSlug, aSlug, ok := strings.Cut(slug, "/"); ok {
+		g := s.Groups[gSlug]
+		path := strings.TrimRight(g.Apps[aSlug].Path, "/")
+		return "https://" + g.Hostname + path + "/"
+	}
+	return "https://" + s.Singles[slug].Hostname + "/"
+}
+
+// openURL opens a URL in the default browser.
+func openURL(url string) error {
+	if url == "" {
+		return fmt.Errorf("no hostname")
+	}
+	opener := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		opener = "open"
+	}
+	return exec.Command(opener, url).Start()
 }
 
 // lookupCurrentImage returns the current image for a slug ("single-slug" or "group-slug/app-slug").

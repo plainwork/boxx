@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/plainwork/boxx/engine/launcher"
 	"github.com/plainwork/boxx/engine/state"
 )
 
@@ -66,8 +67,16 @@ func Patch(ctx context.Context, path string, value any) error {
 }
 
 // Apply rebuilds the full Caddy config from boxx state and pushes it via /load.
+// On a dev machine it first rewrites the launcher page, so the page and the
+// routes change together.
 func Apply(ctx context.Context, s *state.State) error {
-	return Load(ctx, BuildConfig(s))
+	opts := Options{LocalCA: proxyHasLocalCA(ctx), Launcher: launcher.Enabled(s)}
+	if opts.Launcher {
+		if err := launcher.Write(s); err != nil {
+			return fmt.Errorf("launcher page: %w", err)
+		}
+	}
+	return Load(ctx, BuildConfigWith(s, opts))
 }
 
 func waitAdminReady(ctx context.Context, max time.Duration) error {

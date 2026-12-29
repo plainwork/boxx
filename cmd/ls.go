@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/plainwork/boxx/engine/state"
@@ -25,14 +26,14 @@ var lsCmd = &cobra.Command{
 			return json.NewEncoder(os.Stdout).Encode(s)
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "KIND\tSLUG\tHOSTNAME\tPATH\tIMAGE\tLIVE\tDB")
+		fmt.Fprintln(w, "KIND\tSLUG\tHOSTNAME\tPATH\tIMAGE / FOLDER\tLIVE\tDB")
 
 		ssl := keys(s.Singles)
 		sort.Strings(ssl)
 		for _, k := range ssl {
 			a := s.Singles[k]
 			fmt.Fprintf(w, "single\t%s\t%s\t/\t%s\t%s\t%s\n",
-				a.Slug, hostLabel(a.Hostname, a.Aliases), a.Image, a.LiveColor, dbLabel(a.DB))
+				a.Slug, hostLabel(a.Hostname, a.Aliases), sourceLabel(a.Image, a.Dev), a.LiveColor, dbLabel(a.DB))
 		}
 
 		gks := keys(s.Groups)
@@ -44,7 +45,7 @@ var lsCmd = &cobra.Command{
 			for _, ak := range aks {
 				a := g.Apps[ak]
 				fmt.Fprintf(w, "group\t%s/%s\t%s\t%s\t%s\t%s\t%s\n",
-					g.Slug, a.Slug, hostLabel(g.Hostname, g.Aliases), a.Path, a.Image, a.LiveColor, dbLabel(g.DB))
+					g.Slug, a.Slug, hostLabel(g.Hostname, g.Aliases), a.Path, sourceLabel(a.Image, a.Dev), a.LiveColor, dbLabel(g.DB))
 			}
 		}
 		return w.Flush()
@@ -57,6 +58,22 @@ func hostLabel(primary string, aliases []state.Host) string {
 		return primary
 	}
 	return fmt.Sprintf("%s (+%d)", primary, len(aliases))
+}
+
+// sourceLabel is what an app runs: its image, or a dev app's folder.
+func sourceLabel(image string, dev *state.DevSpec) string {
+	if dev == nil {
+		return image
+	}
+	return tildePath(dev.Dir)
+}
+
+// tildePath shortens a path under the home folder to ~/….
+func tildePath(p string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(p, home+"/") {
+		return "~" + strings.TrimPrefix(p, home)
+	}
+	return p
 }
 
 func dbLabel(d *state.DB) string {

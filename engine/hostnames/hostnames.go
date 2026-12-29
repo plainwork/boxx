@@ -8,6 +8,7 @@ package hostnames
 
 import (
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 
@@ -207,4 +208,29 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// IsLocal reports whether a hostname only resolves on this machine or
+// network, so public ACME (Let's Encrypt) can't issue a certificate for it.
+//
+// True for: "localhost", *.localhost, *.local, *.test, *.internal, *.lan,
+// *.home, *.home.arpa, and raw IP addresses (a "*." prefix is ignored).
+func IsLocal(h string) bool {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "" {
+		return false
+	}
+	h = strings.TrimPrefix(h, "*.")
+	if h == "localhost" || net.ParseIP(h) != nil {
+		return true
+	}
+	for _, suffix := range []string{
+		".localhost", ".local", ".test", ".internal",
+		".lan", ".home", ".home.arpa",
+	} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
 }

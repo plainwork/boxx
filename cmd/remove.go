@@ -10,6 +10,7 @@ import (
 
 	"github.com/plainwork/boxx/engine/caddy"
 	"github.com/plainwork/boxx/engine/dockerx"
+	"github.com/plainwork/boxx/engine/installer"
 	"github.com/plainwork/boxx/engine/state"
 	"github.com/spf13/cobra"
 )
@@ -28,7 +29,8 @@ For a single app slug:    removes that app, its DB (if any), volumes, and route.
 For a group slug:         removes ALL apps in the group + the shared DB + volumes.
 For "<group>/<app>":      removes just one app from the group; the shared DB stays.
 
-By default, /storage and database volumes are deleted. Use --keep-data to keep them.`,
+By default, /storage and database volumes are deleted. Use --keep-data to keep them.
+A dev app's project folder is never touched; only its node_modules volume goes.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(c *cobra.Command, args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -86,12 +88,13 @@ By default, /storage and database volumes are deleted. Use --keep-data to keep t
 
 func removeSingle(ctx context.Context, s *state.State, slug string) error {
 	app := s.Singles[slug]
-	for _, color := range []string{"blue", "green"} {
+	for _, color := range installer.AppColors {
 		_ = dockerx.Rm(ctx, "boxx-app-"+slug+"-"+color)
 	}
 	if app.DB != nil {
 		_ = dockerx.Rm(ctx, app.DB.Container)
 	}
+	removeVolumes(ctx, installer.DevModulesVolume(slug))
 	if !rmKeepData {
 		removeVolumes(ctx, "boxx_storage_"+slug, "boxx_db_"+slug)
 	}
@@ -106,9 +109,10 @@ func removeGroup(ctx context.Context, s *state.State, gslug string) error {
 	g := s.Groups[gslug]
 	for aslug := range g.Apps {
 		fullSlug := gslug + "-" + aslug
-		for _, color := range []string{"blue", "green"} {
+		for _, color := range installer.AppColors {
 			_ = dockerx.Rm(ctx, "boxx-app-"+fullSlug+"-"+color)
 		}
+		removeVolumes(ctx, installer.DevModulesVolume(fullSlug))
 		if !rmKeepData {
 			removeVolumes(ctx, "boxx_storage_"+fullSlug)
 		}
@@ -129,9 +133,10 @@ func removeGroup(ctx context.Context, s *state.State, gslug string) error {
 func removeGroupApp(ctx context.Context, s *state.State, gslug, aslug string) error {
 	g := s.Groups[gslug]
 	fullSlug := gslug + "-" + aslug
-	for _, color := range []string{"blue", "green"} {
+	for _, color := range installer.AppColors {
 		_ = dockerx.Rm(ctx, "boxx-app-"+fullSlug+"-"+color)
 	}
+	removeVolumes(ctx, installer.DevModulesVolume(fullSlug))
 	if !rmKeepData {
 		removeVolumes(ctx, "boxx_storage_"+fullSlug)
 	}
@@ -158,7 +163,7 @@ func removeGroupApp(ctx context.Context, s *state.State, gslug, aslug string) er
 // state (e.g. left behind by a failed install that rolled back before saving).
 func removeOrphaned(ctx context.Context, slug string) error {
 	// Remove known container name patterns.
-	for _, color := range []string{"blue", "green"} {
+	for _, color := range installer.AppColors {
 		_ = dockerx.Rm(ctx, "boxx-app-"+slug+"-"+color)
 	}
 	_ = dockerx.Rm(ctx, "boxx-db-"+slug)

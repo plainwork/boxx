@@ -1,6 +1,7 @@
 # boxx
 
-A tiny TUI + CLI for installing and orchestrating dockerized apps on a single Linux host.
+A tiny TUI + CLI for installing and orchestrating dockerized apps on a single Linux host,
+and for running your projects locally on a Mac with hot reload at `https://<name>.localhost`.
 [boxxup.com](https://boxxup.com)
 
 > **A personal project.** boxx works, and I run my own production sites on it, but it's
@@ -105,6 +106,48 @@ boxx group add example-com --app ghcr.io/acme/docs:latest=/docs
   already running aren't touched.
 - Hostname commands take the group slug. `deploy`, `logs` and `remove` take
   `<group>/<app>`; `boxx remove <group>` removes every app and the database.
+
+## Local development (macOS)
+
+boxx can also run the projects you'd normally start with `bun run dev`, so they're always
+up at a stable `https://<name>.localhost` instead of a port you have to remember:
+
+```sh
+boxx install --dev ~/Development/stored --db mysql          # https://stored.localhost
+boxx install --dev ~/Development/cover-calc --host covers.localhost
+boxx install --dev ~/Development/barded --port 4000         # a server with a fixed port
+
+# a group: nurun at /, nurun-admin at /admin, one shared database
+boxx install-group --host nurun.localhost --db mysql \
+  --dev ~/Development/nurun=/ --dev ~/Development/nurun-admin=/admin
+```
+
+In the TUI, type a folder (`~/…`, `/…`, `./…`) where it asks for an image.
+
+**https://boxx.localhost** is a launcher: every app with its links, folder and database,
+filterable from the keyboard (type, `↑ ↓`, `enter`). boxx rewrites it whenever apps change
+and the proxy serves it, so nothing extra runs. It's on for a Mac, or any host with an app
+on a local hostname, and no app can claim that hostname.
+
+- **Hot reload.** The folder is mounted into a runtime container (`oven/bun:1`, or `node:22`
+  for npm projects) that runs the project's own dev script, so `bun --watch`, `--hot`,
+  `tailwindcss --watch` and live-reload sockets all see your saves. Nothing is rebuilt.
+- **One port, no clashes.** Every dev app has its own container, so they can all listen on
+  `$PORT` (3000). `--port` is for servers that ignore `$PORT`.
+- **HTTPS that's already trusted.** With [mkcert](https://github.com/FiloSottile/mkcert)
+  installed (`brew install mkcert && mkcert -install`), its root signs every local
+  certificate. Without it, `boxx doctor` shows how to trust Caddy's own root instead.
+- **No DNS setup.** `*.localhost` resolves to this machine. Other local names (`.test`,
+  `.local`) work too but need an `/etc/hosts` entry; `boxx doctor` prints it.
+- **Always on.** Dev apps restart with Docker Desktop. The proxy listens on 127.0.0.1 only.
+- **Env.** The project's `.env` is still read. `DATABASE_URL`, `PORT`, `BASE_PATH` and
+  anything set with `boxx config set` win over it. `NODE_ENV` is `development`.
+- **Dependencies** live in a volume, so the container gets Linux builds and your own
+  `node_modules` stays as it is. After changing dependencies run `boxx reinstall <app>`.
+- `boxx deploy <app>` recreates a dev app's container (e.g. after `boxx config set`), and
+  `boxx remove <app>` removes it without touching the folder.
+- Live-reload clients must connect with `wss://` on an https page:
+  `(location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + …`.
 
 ## Upgrading
 

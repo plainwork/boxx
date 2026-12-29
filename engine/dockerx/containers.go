@@ -74,6 +74,9 @@ type RunOpts struct {
 	Volumes  map[string]string // host_path_or_volume_name -> container_path
 	Cmd      []string          // override CMD
 	Restart  string            // "" | "always" | "unless-stopped"
+	Workdir  string            // -w; "" keeps the image's WORKDIR
+	Stdin    bool              // -i: keep stdin open, as a terminal would
+	Labels   map[string]string // --label key=value
 }
 
 // Run creates and starts a detached container. Fails if a container with the
@@ -85,6 +88,15 @@ func Run(ctx context.Context, opts RunOpts) error {
 	}
 	if opts.Restart != "" {
 		args = append(args, "--restart", opts.Restart)
+	}
+	if opts.Workdir != "" {
+		args = append(args, "-w", opts.Workdir)
+	}
+	if opts.Stdin {
+		args = append(args, "-i")
+	}
+	for k, v := range opts.Labels {
+		args = append(args, "--label", k+"="+v)
 	}
 	for _, e := range opts.Env {
 		args = append(args, "-e", e)
@@ -102,6 +114,21 @@ func Run(ctx context.Context, opts RunOpts) error {
 		return fmt.Errorf("docker run %s: %s", opts.Name, strings.TrimSpace(string(b)))
 	}
 	return nil
+}
+
+// ImageExists reports whether an image is already present locally.
+func ImageExists(ctx context.Context, image string) bool {
+	return exec.CommandContext(ctx, "docker", "image", "inspect", image).Run() == nil
+}
+
+// Label returns one label of a container, or "" when it is missing.
+func Label(ctx context.Context, container, key string) string {
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format",
+		"{{index .Config.Labels \""+key+"\"}}", container).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // Restart restarts a running container. Missing container is not an error.

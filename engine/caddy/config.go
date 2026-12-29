@@ -2,43 +2,21 @@ package caddy
 
 import (
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/plainwork/boxx/engine/hostnames"
+	"github.com/plainwork/boxx/engine/launcher"
 	"github.com/plainwork/boxx/engine/state"
 )
 
 // IsLocalHostname reports whether a hostname is a local-only name that
-// public ACME (Let's Encrypt) cannot issue a certificate for.
-//
-// True for: "localhost", *.localhost, *.local, *.test, *.internal,
-// *.lan, *.home, *.home.arpa, and raw IP addresses.
-func IsLocalHostname(h string) bool {
-	h = strings.ToLower(strings.TrimSpace(h))
-	if h == "" {
-		return false
-	}
-	if h == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return true
-	}
-	for _, suffix := range []string{
-		".localhost", ".local", ".test", ".internal",
-		".lan", ".home", ".home.arpa",
-	} {
-		if strings.HasSuffix(h, suffix) {
-			return true
-		}
-	}
-	return false
-}
+// public ACME (Let's Encrypt) cannot issue a certificate for. See hostnames.IsLocal.
+func IsLocalHostname(h string) bool { return hostnames.IsLocal(h) }
 
 // AskAddr is where the in-container on-demand TLS permission endpoint listens.
 // It is served by Caddy itself and never published outside the container.
@@ -64,15 +42,29 @@ type site struct {
 //   - A hostname claimed by two apps goes to the first one only (singles
 //     before groups, by slug); `boxx doctor` reports the duplicate
 //   - Public wildcards get certificates on demand, gated by the "ask" server
+//   - Local hostnames (.localhost, .test, …) get certificates from Caddy's
+//     internal CA, which is the mkcert root when the proxy has one mounted
 //
 // We always emit a complete config so /load is fully idempotent.
-func BuildConfig(s *state.State) map[string]any {
+func BuildConfig(s *state.State) map[string]any { return BuildConfigWith(s, Options{}) }
+
+// Options are facts about the running proxy that the config depends on.
+type Options struct {
+	// LocalCA is true when the proxy has a CA root mounted at LocalCAMount,
+	// which then signs the certificates for local hostnames.
+	LocalCA bool
+	// Launcher serves the launcher page (engine/launcher) on launcher.Hostname.
+	Launcher bool
+}
+
+// BuildConfigWith is BuildConfig for a proxy described by opts.
+func BuildConfigWith(s *state.State, opts Options) map[string]any {
 	sites := []site{}
 
-	// Singles: live container on port 80 over boxx_net.
+	// Singles: live container over boxx_net, on port 80 (a dev app: its dev server port).
 	for _, slug := range sortedKeys(s.Singles) {
 		app := s.Singles[slug]
-		dial := containerName(slug, app.LiveColor) + ":80"
+		dial := containerName(slug, app.LiveColor) + ":" + strconv.Itoa(state.UpstreamPort(app.Dev))
 		sites = append(sites, site{app.Hostname, app.Aliases, []any{pathHandler("", dial)}})
 	}
 
@@ -87,7 +79,7 @@ func BuildConfig(s *state.State) map[string]any {
 		handlers := []any{}
 		for _, aslug := range appSlugs {
 			a := g.Apps[aslug]
-			dial := containerName(gslug+"-"+aslug, a.LiveColor) + ":80"
+			dial := containerName(gslug+"-"+aslug, a.LiveColor) + ":" + strconv.Itoa(state.UpstreamPort(a.Dev))
 			handlers = append(handlers, pathHandler(a.Path, dial))
 		}
 		sites = append(sites, site{g.Hostname, g.Aliases, handlers})
@@ -97,6 +89,12 @@ func BuildConfig(s *state.State) map[string]any {
 	wildRoutes := map[string]map[string]any{}
 	claimed := map[string]bool{}
 	localHosts := []string{}
+	if opts.Launcher {
+		// First, so no app (even a *.localhost wildcard) can take it.
+		claimed[launcher.Hostname] = true
+		localHosts = append(localHosts, launcher.Hostname)
+		routes = append(routes, hostRoute([]string{launcher.Hostname}, []any{launcherHandler()}))
+	}
 	onDemand := []string{}
 	for _, st := range sites {
 		if st.primary == "" {
@@ -145,18 +143,10 @@ func BuildConfig(s *state.State) map[string]any {
 		routes = append(routes, wildRoutes[w])
 	}
 
-	// Skip ACME for local-only hostnames (.localhost, .local, .test, IPs, …).
-	// Caddy will still serve them over HTTP on :80; HTTPS on :443 falls back
-	// to its internal self-signed CA automatically for those names.
-	autoHTTPS := map[string]any{"disable": false}
-	if len(localHosts) > 0 {
-		autoHTTPS["skip_certificates"] = localHosts
-	}
-
 	servers := map[string]any{
 		"srv0": map[string]any{
 			"listen":          []string{":443"},
-			"automatic_https": autoHTTPS,
+			"automatic_https": map[string]any{"disable": false},
 			"routes":          routes,
 			"logs": map[string]any{
 				"default_logger_name": "access",
@@ -165,10 +155,26 @@ func BuildConfig(s *state.State) map[string]any {
 	}
 	apps := map[string]any{
 		"http": map[string]any{"servers": servers},
+		"pki":  localPKI(opts.LocalCA),
 	}
+	// Local-only hostnames (.localhost, .local, .test, IPs, …) can't get a
+	// Let's Encrypt certificate, so Caddy's internal CA issues theirs.
+	policies := []any{}
+	if len(localHosts) > 0 {
+		policies = append(policies, map[string]any{
+			"subjects": localHosts,
+			"issuers":  []any{map[string]any{"module": "internal"}},
+		})
+	}
+	automation := map[string]any{}
 	if len(onDemand) > 0 {
 		servers["ask"] = askServer(onDemand)
-		apps["tls"] = onDemandTLS(onDemand)
+		automation["on_demand"] = onDemandPermission()
+		policies = append(policies, map[string]any{"subjects": onDemand, "on_demand": true})
+	}
+	if len(policies) > 0 {
+		automation["policies"] = policies
+		apps["tls"] = map[string]any{"automation": automation}
 	}
 
 	return map[string]any{
@@ -192,23 +198,39 @@ func BuildConfig(s *state.State) map[string]any {
 	}
 }
 
-// onDemandTLS issues certificates for wildcard hostnames one subdomain at a
-// time, on the first TLS handshake, after the ask server approves the name.
-// This avoids wildcard certificates, which need a DNS-provider plugin.
-func onDemandTLS(wildcards []string) map[string]any {
+// onDemandPermission gates on-demand certificates, which public wildcard
+// hostnames get one subdomain at a time on the first TLS handshake, on the
+// ask server approving the name. This avoids wildcard certificates, which
+// need a DNS-provider plugin.
+func onDemandPermission() map[string]any {
 	return map[string]any{
-		"automation": map[string]any{
-			"on_demand": map[string]any{
-				"permission": map[string]any{
-					"module":   "http",
-					"endpoint": "http://" + AskAddr + "/ask",
-				},
-			},
-			"policies": []any{
-				map[string]any{"subjects": wildcards, "on_demand": true},
-			},
+		"permission": map[string]any{
+			"module":   "http",
+			"endpoint": "http://" + AskAddr + "/ask",
 		},
 	}
+}
+
+// localPKI configures Caddy's internal CA. It never tries to install its root
+// into the container's trust store, which would be pointless. With a mounted
+// CA (the mkcert root, already trusted on this machine), that root signs the
+// local certificates directly; otherwise Caddy makes its own root under /data.
+func localPKI(mounted bool) map[string]any {
+	ca := map[string]any{"install_trust": false}
+	if mounted {
+		// The mkcert root is also the intermediate: it has pathlen:0, so it
+		// may only sign leaf certificates itself. A Caddy-made intermediate
+		// under it makes macOS reject the chain ("PathLengthConstraint
+		// exceeded"), even though OpenSSL-based clients accept it.
+		pair := map[string]any{
+			"certificate": LocalCAMount + "/rootCA.pem",
+			"private_key": LocalCAMount + "/rootCA-key.pem",
+			"format":      "pem_file",
+		}
+		ca["root"] = pair
+		ca["intermediate"] = pair
+	}
+	return map[string]any{"certificate_authorities": map[string]any{"local": ca}}
 }
 
 // askServer answers Caddy's on-demand permission check: 200 when ?domain=
@@ -234,6 +256,20 @@ func askServer(wildcards []string) map[string]any {
 		"listen":          []string{AskAddr},
 		"automatic_https": map[string]any{"disable": true},
 		"routes":          routes,
+	}
+}
+
+// launcherHandler serves the launcher page boxx writes into the proxy's
+// /config mount, never cached so a new app shows up on the next load.
+func launcherHandler() map[string]any {
+	return map[string]any{
+		"handle": []any{
+			map[string]any{
+				"handler":  "headers",
+				"response": map[string]any{"set": map[string]any{"Cache-Control": []string{"no-store"}}},
+			},
+			map[string]any{"handler": "file_server", "root": launcher.ProxyDir},
+		},
 	}
 }
 

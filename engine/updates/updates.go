@@ -38,7 +38,7 @@ func CheckAll(ctx context.Context, s *state.State, progress func(slug, msg strin
 	var results []Result
 
 	for slug, app := range s.Singles {
-		if app.UpdatePolicy.Mode == state.UpdateModeOff {
+		if app.UpdatePolicy.Mode == state.UpdateModeOff || app.Dev != nil {
 			continue
 		}
 		r := checkOne(ctx, slug, "", app.Image, app.UpdatePolicy.CurrentDigest)
@@ -51,7 +51,7 @@ func CheckAll(ctx context.Context, s *state.State, progress func(slug, msg strin
 
 	for gslug, grp := range s.Groups {
 		for aslug, app := range grp.Apps {
-			if app.UpdatePolicy.Mode == state.UpdateModeOff {
+			if app.UpdatePolicy.Mode == state.UpdateModeOff || app.Dev != nil {
 				continue
 			}
 			r := checkOne(ctx, gslug, aslug, app.Image, app.UpdatePolicy.CurrentDigest)
@@ -259,6 +259,9 @@ func resolveImageAndDigest(s *state.State, slug, appSlug string) (image, digest 
 		if !ok {
 			return "", "", fmt.Errorf("no single app %q", slug)
 		}
+		if app.Dev != nil {
+			return "", "", fmt.Errorf("%s is a dev app: it runs a folder, so there are no image updates", slug)
+		}
 		return app.Image, app.UpdatePolicy.CurrentDigest, nil
 	}
 	grp, ok := s.Groups[slug]
@@ -268,6 +271,9 @@ func resolveImageAndDigest(s *state.State, slug, appSlug string) (image, digest 
 	app, ok := grp.Apps[appSlug]
 	if !ok {
 		return "", "", fmt.Errorf("group %q has no app %q", slug, appSlug)
+	}
+	if app.Dev != nil {
+		return "", "", fmt.Errorf("%s/%s is a dev app: it runs a folder, so there are no image updates", slug, appSlug)
 	}
 	return app.Image, app.UpdatePolicy.CurrentDigest, nil
 }

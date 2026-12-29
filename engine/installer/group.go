@@ -26,10 +26,11 @@ type GroupSpec struct {
 
 // GroupApp describes one app within a group install.
 type GroupApp struct {
-	Slug  string            // optional; derived from Image if empty
-	Image string            // required
+	Slug  string            // optional; derived from Image (or the dev folder) if empty
+	Image string            // required unless Dev is set
 	Path  string            // required, e.g. "/" or "/admin"
 	Env   map[string]string // optional; extra env vars injected into the container
+	Dev   *state.DevSpec    // set to run a dev app from a folder instead of Image
 }
 
 // InstallGroup runs the install state machine for a group of apps that share
@@ -187,7 +188,11 @@ func prepareGroupApps(apps []GroupApp, existing map[string]state.GroupApp) error
 		paths[routePath(a.Path)] = slug
 	}
 	for i, a := range apps {
-		if a.Image == "" {
+		if a.Dev != nil {
+			if err := PrepareDev(a.Dev); err != nil {
+				return fmt.Errorf("apps[%d]: %w", i, err)
+			}
+		} else if a.Image == "" {
 			return fmt.Errorf("apps[%d]: image is required", i)
 		}
 		if a.Path == "" {
@@ -199,7 +204,9 @@ func prepareGroupApps(apps []GroupApp, existing map[string]state.GroupApp) error
 		if a.Slug == "" {
 			// Derive slug from path (e.g. "/admin" → "admin", "/" → image-derived).
 			pathSlug := strings.Trim(a.Path, "/")
-			if pathSlug == "" {
+			if pathSlug == "" && a.Dev != nil {
+				pathSlug = DevSlug(a.Dev.Dir)
+			} else if pathSlug == "" {
 				pathSlug = util.Slugify(a.Image)
 			} else {
 				pathSlug = util.Slugify(pathSlug)
@@ -229,6 +236,9 @@ func prepareGroupApps(apps []GroupApp, existing map[string]state.GroupApp) error
 func startGroupApps(ctx context.Context, gslug string, add []GroupApp, dbRec *state.DB, progress Progress) (map[string]state.GroupApp, func(), error) {
 	// pull first so we fail early on auth/registry issues
 	for _, a := range add {
+		if a.Dev != nil {
+			continue // dev runtimes are pulled when started, and only if missing
+		}
 		progress("pull", "docker pull "+a.Image)
 		if err := dockerx.Pull(ctx, a.Image); err != nil {
 			return nil, nil, err
@@ -245,6 +255,27 @@ func startGroupApps(ctx context.Context, gslug string, add []GroupApp, dbRec *st
 	}
 	for _, a := range add {
 		fullSlug := gslug + "-" + a.Slug
+		if a.Dev != nil {
+			env := devEnv(a.Env, dbRec, a.Path, a.Dev.Port)
+			container, err := startDev(ctx, fullSlug, a.Dev, env, progress)
+			if err != nil {
+				rollback()
+				return nil, nil, err
+			}
+			started = append(started, container)
+			if warn := waitDevServer(ctx, container, a.Dev.Port, devWaitTime, progress); warn != "" {
+				progress("warn", a.Slug+": "+warn)
+			}
+			apps[a.Slug] = state.GroupApp{
+				Slug:         a.Slug,
+				Path:         a.Path,
+				LiveColor:    state.DevColor,
+				Dev:          a.Dev,
+				Env:          a.Env,
+				UpdatePolicy: state.UpdatePolicy{Mode: state.UpdateModeOff},
+			}
+			continue
+		}
 		container := caddyContainerName(fullSlug, "blue")
 		// spec env (from --env-file) first, then auto-managed keys last so they always win.
 		env := []string{}

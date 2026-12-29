@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>boxx</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1.5' y='1.5' width='13' height='13' rx='3' fill='none' stroke='%2360a5fa' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.5' fill='%2360a5fa'/%3E%3C/svg%3E">
+<style>
+  /* The TUI palette (tui/theme.go), light and dark. */
+  :root {
+    --fg: #1a1a1a; --muted: #6b7280; --dim: #d1d5db; --border: #9ca3af;
+    --panel: #f3f4f6; --bg: #ffffff; --accent: #1d4ed8; --ok: #047857; --warn: #b45309;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e6e6e6; --muted: #9ca3af; --dim: #374151; --border: #4b5563;
+      --panel: #111827; --bg: #0b0f17; --accent: #60a5fa; --ok: #34d399; --warn: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  main { max-width: 1180px; margin: 0 auto; padding: 28px 16px 48px; }
+  a { color: inherit; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .title { background: #1d4ed8; color: #fff; font-weight: 700; padding: 1px 14px; }
+  .muted { color: var(--muted); }
+  .count { margin-left: auto; color: var(--muted); }
+
+  .filter {
+    display: flex; align-items: center; gap: 10px; margin: 22px 0 6px;
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+  }
+  .filter:focus-within { border-color: var(--accent); }
+  .filter span { color: var(--accent); font-weight: 700; }
+  .filter input {
+    flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+    color: var(--fg); font: inherit;
+  }
+  .keys { color: var(--muted); font-size: 12px; margin: 0 0 22px 2px; }
+  .keys b { color: var(--accent); font-weight: 700; }
+
+  .grid { display: grid; grid-template-columns: 1fr; gap: 18px; }
+  fieldset {
+    margin: 0; min-width: 0; border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 16px 14px; cursor: pointer;
+  }
+  fieldset:hover { border-color: var(--muted); }
+  fieldset.sel { border-color: var(--accent); }
+  legend { padding: 0 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  legend .dot { color: var(--accent); }
+  legend a { text-decoration: none; font-weight: 700; }
+  legend a:hover { text-decoration: underline; }
+  legend .slug { color: var(--muted); }
+  .app { padding: 7px 0 2px; }
+  .app + .app { border-top: 1px dashed var(--dim); }
+  .row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .row a.path { font-weight: 700; text-decoration: none; }
+  .row a.path:hover { text-decoration: underline; }
+  .tag { font-size: 12px; padding: 0 6px; border-radius: 4px; border: 1px solid currentColor; }
+  .tag.dev { color: var(--accent); }
+  .tag.db { color: var(--warn); }
+  .detail { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .detail code { font: inherit; color: var(--fg); opacity: .8; }
+  .also { color: var(--muted); font-size: 12.5px; padding-top: 8px; overflow-wrap: anywhere; }
+  .also a { color: var(--muted); }
+  .empty { border: 1px dashed var(--border); border-radius: 10px; padding: 28px; color: var(--muted); }
+  .empty code, footer code { color: var(--fg); }
+  .none { display: none; color: var(--muted); padding: 8px 2px; }
+  footer { margin-top: 34px; color: var(--muted); font-size: 12.5px; display: flex; gap: 0 10px; flex-wrap: wrap; }
+  footer span + span::before { content: "·"; margin-right: 10px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="title">boxx</span>
+    {{if .Machine}}<span class="muted">{{.Machine}}</span>{{end}}
+    <span class="count">{{len .Sites}} site{{if ne (len .Sites) 1}}s{{end}}{{if .Dev}} · {{.Dev}} dev app{{if ne .Dev 1}}s{{end}}{{end}}</span>
+  </header>
+
+{{if .Sites}}
+  <label class="filter"><span>/</span><input id="q" type="search" placeholder="filter by name, host, folder…" autofocus autocomplete="off" spellcheck="false"></label>
+  <div class="keys"><b>↑ ↓</b> select · <b>enter</b> open · <b>⌘ enter</b> new tab · <b>esc</b> clear</div>
+
+  <div class="grid" id="sites">
+  {{range .Sites}}
+    <fieldset data-url="{{.URL}}" data-search="{{.Search}}">
+      <legend><span class="dot">○</span> <a href="{{.URL}}">{{.Host}}</a> <span class="slug">({{.Name}})</span></legend>
+      {{range .Apps}}
+      <div class="app">
+        <div class="row">
+          <a class="path" href="{{.URL}}">{{.Path}}</a>
+          {{if ne .Name .Ref}}<span class="muted">{{.Name}}</span>{{end}}
+          {{if .Dev}}<span class="tag dev">dev</span>{{end}}
+        </div>
+        {{if .Dev}}
+        <div class="detail">{{.Folder}} · <code>{{.Cmd}}</code> · :{{.Port}}</div>
+        {{else if .Image}}
+        <div class="detail">{{.Image}}</div>
+        {{end}}
+      </div>
+      {{end}}
+      {{if or .DB .Also}}
+      <div class="also">
+        {{if .DB}}<span class="tag db">{{.DB}}</span> {{end}}
+        {{range $i, $a := .Also}}{{if $i}}, {{else}}also {{end}}{{if $a.URL}}<a href="{{$a.URL}}">{{$a.Name}}</a>{{else}}{{$a.Name}}{{end}}{{if $a.Redirect}} →{{end}}{{end}}
+      </div>
+      {{end}}
+    </fieldset>
+  {{end}}
+  </div>
+  <div class="none" id="none">Nothing matches.</div>
+{{else}}
+  <div class="empty" style="margin-top:22px">
+    No apps yet. Add a project with <code>boxx install --dev ~/path/to/project</code>
+    and it shows up here at <code>https://&lt;folder&gt;.localhost</code>.
+  </div>
+{{end}}
+
+  <footer>
+    <span>updated <time id="updated" datetime="{{.Updated.Format "2006-01-02T15:04:05Z07:00"}}">{{.Updated.Format "Jan 2 15:04"}}</time></span>
+    <span>add a project: <code>boxx install --dev &lt;folder&gt;</code></span>
+    <span><code>boxx</code> opens the TUI</span>
+  </footer>
+</main>
+<script>
+(function () {
+  var q = document.getElementById("q");
+  var cards = Array.prototype.slice.call(document.querySelectorAll("#sites fieldset"));
+  var none = document.getElementById("none");
+  var sel = 0;
+
+  function visible() { return cards.filter(function (c) { return !c.hidden; }); }
+
+  function mark() {
+    var v = visible();
+    if (sel >= v.length) sel = v.length - 1;
+    if (sel < 0) sel = 0;
+    cards.forEach(function (c) {
+      var on = c === v[sel];
+      c.classList.toggle("sel", on);
+      c.querySelector(".dot").textContent = on ? "●" : "○";
+    });
+    if (none) none.style.display = v.length ? "none" : "block";
+  }
+
+  function filter() {
+    var words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    cards.forEach(function (c) {
+      var text = c.getAttribute("data-search");
+      c.hidden = !words.every(function (w) { return text.indexOf(w) >= 0; });
+    });
+    sel = 0;
+    mark();
+  }
+
+  function open(card, newTab) {
+    if (!card) return;
+    var url = card.getAttribute("data-url");
+    if (newTab) window.open(url, "_blank", "noopener"); else location.href = url;
+  }
+
+  if (q) {
+    q.addEventListener("input", filter);
+    // Keys work wherever focus is: browsers often leave it in the address
+    // bar or skip autofocus, so the filter box can't be relied on to have it.
+    document.addEventListener("keydown", function (e) {
+      if (e.isComposing) return;
+      var v = visible();
+      var inLink = e.target.closest && e.target.closest("a");
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        sel += e.key === "ArrowDown" ? 1 : -1;
+        mark();
+        if (v[sel]) v[sel].scrollIntoView({ block: "nearest" });
+        e.preventDefault();
+      } else if (e.key === "Enter" && !inLink) {
+        // A focused link opens itself; otherwise open the selected site.
+        open(v[sel], e.metaKey || e.ctrlKey);
+        e.preventDefault();
+      } else if (e.key === "Escape") {
+        q.value = ""; filter(); q.focus();
+      } else if (document.activeElement !== q && !e.metaKey && !e.ctrlKey && !e.altKey &&
+                 (e.key === "/" || e.key.length === 1)) {
+        // Typing anywhere goes to the filter; "/" just focuses it.
+        q.focus();
+        if (e.key === "/") e.preventDefault();
+      }
+    });
+    cards.forEach(function (c) {
+      c.addEventListener("click", function (e) {
+        if (e.target.closest("a")) return; // links open themselves
+        open(c, e.metaKey || e.ctrlKey);
+      });
+    });
+    mark();
+  }
+
+  // "updated 3 min ago"
+  var t = document.getElementById("updated");
+  var when = new Date(t.getAttribute("datetime"));
+  function ago() {
+    var s = Math.round((Date.now() - when) / 1000);
+    t.textContent = s < 60 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago"
+      : s < 86400 ? Math.round(s / 3600) + " h ago" : when.toLocaleString();
+  }
+  ago(); setInterval(ago, 30000);
+})();
+</script>
+</body>
+</html>

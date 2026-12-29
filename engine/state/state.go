@@ -108,7 +108,8 @@ type Single struct {
 	Image        string            `json:"image"`
 	Hostname     string            `json:"hostname"`          // primary (canonical) hostname
 	Aliases      []Host            `json:"aliases,omitempty"` // extra hostnames
-	LiveColor    string            `json:"live_color"` // "blue" | "green"
+	LiveColor    string            `json:"live_color"` // "blue" | "green" | "dev"
+	Dev          *DevSpec          `json:"dev,omitempty"` // set for a dev app: runs a local folder instead of an image
 	DB           *DB               `json:"db,omitempty"`
 	Registry     string            `json:"registry,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
@@ -129,11 +130,35 @@ type GroupApp struct {
 	Slug         string            `json:"slug"`
 	Image        string            `json:"image"`
 	Path         string            `json:"path"`       // e.g. "/", "/admin"
-	LiveColor    string            `json:"live_color"` // "blue" | "green"
+	LiveColor    string            `json:"live_color"` // "blue" | "green" | "dev"
+	Dev          *DevSpec          `json:"dev,omitempty"`  // set for a dev app: runs a local folder instead of an image
 	Registry     string            `json:"registry,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
 	UpdatePolicy UpdatePolicy      `json:"update_policy,omitempty"`
 	PrevEnv      *EnvBackup        `json:"prev_env,omitempty"`
+}
+
+// DevColor is the LiveColor of a dev app. Dev apps run one container,
+// boxx-app-<slug>-dev, and are recreated in place instead of blue/green.
+const DevColor = "dev"
+
+// DevSpec describes a dev app: a project folder on the host, bind-mounted
+// into a runtime image that runs the project's own dev command, so edits
+// hot-reload without rebuilding an image.
+type DevSpec struct {
+	Dir   string `json:"dir"`   // absolute host path, mounted at /app
+	Image string `json:"image"` // runtime image, e.g. "oven/bun:1"
+	Cmd   string `json:"cmd"`   // shell command run in /app, e.g. "bun install && exec bun run dev"
+	Port  int    `json:"port"`  // port the dev server listens on inside the container
+}
+
+// UpstreamPort is the port the proxy dials for an app: the dev server's port
+// for a dev app, 80 (the boxx contract) otherwise.
+func UpstreamPort(d *DevSpec) int {
+	if d != nil && d.Port > 0 {
+		return d.Port
+	}
+	return 80
 }
 
 // ---------- paths ----------

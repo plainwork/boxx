@@ -3,6 +3,7 @@ package caddy
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/plainwork/boxx/engine/state"
@@ -28,6 +29,11 @@ type route struct {
 	} `json:"handle"`
 }
 
+type keyPair struct {
+	Certificate string `json:"certificate"`
+	PrivateKey  string `json:"private_key"`
+}
+
 type config struct {
 	Apps struct {
 		HTTP struct {
@@ -39,16 +45,32 @@ type config struct {
 		} `json:"http"`
 		TLS *struct {
 			Automation struct {
+				OnDemand *struct{} `json:"on_demand"`
 				Policies []struct {
 					Subjects []string `json:"subjects"`
 					OnDemand bool     `json:"on_demand"`
+					Issuers  []struct {
+						Module string `json:"module"`
+					} `json:"issuers"`
 				} `json:"policies"`
 			} `json:"automation"`
 		} `json:"tls"`
+		PKI struct {
+			CAs map[string]struct {
+				InstallTrust *bool `json:"install_trust"`
+				Root         *keyPair `json:"root"`
+				Intermediate *keyPair `json:"intermediate"`
+			} `json:"certificate_authorities"`
+		} `json:"pki"`
 	} `json:"apps"`
 }
 
 func build(t *testing.T, s *state.State) config {
+	t.Helper()
+	return buildWith(t, s, Options{})
+}
+
+func buildWith(t *testing.T, s *state.State, opts Options) config {
 	t.Helper()
 	if s.Singles == nil {
 		s.Singles = map[string]state.Single{}
@@ -56,7 +78,7 @@ func build(t *testing.T, s *state.State) config {
 	if s.Groups == nil {
 		s.Groups = map[string]state.Group{}
 	}
-	b, err := json.Marshal(BuildConfig(s))
+	b, err := json.Marshal(BuildConfigWith(s, opts))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,18 +178,130 @@ func TestBuildConfigAliases(t *testing.T) {
 	}
 }
 
-func TestBuildConfigLocalWildcardSkipsOnDemand(t *testing.T) {
+func TestBuildConfigLocalHostsUseInternalCA(t *testing.T) {
 	c := build(t, &state.State{
 		Singles: map[string]state.Single{
 			"dev": {Hostname: "app.localhost", Aliases: []state.Host{{Name: "*.app.localhost"}}},
 		},
 	})
-	if c.Apps.TLS != nil {
+	if _, ok := c.Apps.HTTP.Servers["srv0"].AutomaticHTTPS["skip_certificates"]; ok {
+		t.Error("local hostnames must not skip certificates: https would have none")
+	}
+	if c.Apps.TLS == nil {
+		t.Fatal("no tls app")
+	}
+	if c.Apps.TLS.Automation.OnDemand != nil {
 		t.Error("local wildcards must not enable on-demand TLS")
 	}
-	skip := c.Apps.HTTP.Servers["srv0"].AutomaticHTTPS["skip_certificates"]
-	if !reflect.DeepEqual(skip, []any{"app.localhost", "*.app.localhost"}) {
-		t.Errorf("skip_certificates = %v", skip)
+	pols := c.Apps.TLS.Automation.Policies
+	if len(pols) != 1 {
+		t.Fatalf("policies = %+v", pols)
+	}
+	if !reflect.DeepEqual(pols[0].Subjects, []string{"app.localhost", "*.app.localhost"}) || pols[0].OnDemand {
+		t.Errorf("policy = %+v", pols[0])
+	}
+	if len(pols[0].Issuers) != 1 || pols[0].Issuers[0].Module != "internal" {
+		t.Errorf("issuers = %+v", pols[0].Issuers)
+	}
+}
+
+func TestBuildConfigLocalAndPublicPolicies(t *testing.T) {
+	c := build(t, &state.State{
+		Singles: map[string]state.Single{
+			"dev":  {Hostname: "dev.localhost"},
+			"saas": {Hostname: "example.com", Aliases: []state.Host{{Name: "*.example.com"}}},
+		},
+	})
+	pols := c.Apps.TLS.Automation.Policies
+	if len(pols) != 2 {
+		t.Fatalf("policies = %+v", pols)
+	}
+	if !reflect.DeepEqual(pols[0].Subjects, []string{"dev.localhost"}) || pols[0].Issuers[0].Module != "internal" {
+		t.Errorf("local policy = %+v", pols[0])
+	}
+	// example.com is left to automatic HTTPS (Let's Encrypt); only its
+	// wildcard is on demand.
+	if !reflect.DeepEqual(pols[1].Subjects, []string{"*.example.com"}) || !pols[1].OnDemand || len(pols[1].Issuers) != 0 {
+		t.Errorf("on-demand policy = %+v", pols[1])
+	}
+	if c.Apps.TLS.Automation.OnDemand == nil {
+		t.Error("on-demand permission missing")
+	}
+}
+
+func TestBuildConfigLocalCARoot(t *testing.T) {
+	s := &state.State{Singles: map[string]state.Single{"dev": {Hostname: "dev.localhost"}}}
+
+	ca := build(t, s).Apps.PKI.CAs["local"]
+	if ca.InstallTrust == nil || *ca.InstallTrust {
+		t.Error("install_trust must be false")
+	}
+	if ca.Root != nil {
+		t.Error("no root without a mounted CA: Caddy makes its own")
+	}
+
+	// The mkcert root has pathlen:0, so it must sign leaves itself: it is
+	// the intermediate too.
+	ca = buildWith(t, s, Options{LocalCA: true}).Apps.PKI.CAs["local"]
+	want := keyPair{Certificate: "/boxx-ca/rootCA.pem", PrivateKey: "/boxx-ca/rootCA-key.pem"}
+	if ca.Root == nil || *ca.Root != want {
+		t.Errorf("root = %+v", ca.Root)
+	}
+	if ca.Intermediate == nil || *ca.Intermediate != want {
+		t.Errorf("intermediate = %+v", ca.Intermediate)
+	}
+}
+
+func TestBuildConfigLauncher(t *testing.T) {
+	s := &state.State{Singles: map[string]state.Single{
+		// a *.localhost wildcard must not swallow boxx.localhost
+		"dev": {Hostname: "dev.localhost", Aliases: []state.Host{{Name: "*.localhost"}}},
+	}}
+	if summarize(build(t, s))[0][0].([]string)[0] == "boxx.localhost" {
+		t.Fatal("launcher route without Options.Launcher")
+	}
+
+	c := buildWith(t, s, Options{Launcher: true})
+	first := c.Apps.HTTP.Servers["srv0"].Routes[0]
+	if !reflect.DeepEqual(first.hosts(), []string{"boxx.localhost"}) {
+		t.Fatalf("first route = %v", first.hosts())
+	}
+	b, _ := json.Marshal(BuildConfigWith(s, Options{Launcher: true}))
+	if !strings.Contains(string(b), `{"handler":"file_server","root":"/config/launcher"}`) {
+		t.Errorf("no file_server for the launcher in %s", b)
+	}
+	subjects := c.Apps.TLS.Automation.Policies[0].Subjects
+	if subjects[0] != "boxx.localhost" {
+		t.Errorf("local cert subjects = %v", subjects)
+	}
+}
+
+func TestBuildConfigDevAppsDialTheirPort(t *testing.T) {
+	c := build(t, &state.State{
+		Singles: map[string]state.Single{
+			"stored": {Hostname: "stored.localhost", LiveColor: "dev", Dev: &state.DevSpec{Dir: "/src/stored", Port: 3000}},
+			"barded": {Hostname: "barded.localhost", LiveColor: "dev", Dev: &state.DevSpec{Dir: "/src/barded", Port: 4000}},
+		},
+		Groups: map[string]state.Group{
+			"nurun-localhost": {Hostname: "nurun.localhost", Apps: map[string]state.GroupApp{
+				"nurun": {Path: "/", LiveColor: "dev", Dev: &state.DevSpec{Port: 3000}},
+				"admin": {Path: "/admin", LiveColor: "blue"},
+			}},
+		},
+	})
+	want := [][2]any{
+		{[]string{"barded.localhost"}, "dial:boxx-app-barded-dev:4000"},
+		{[]string{"stored.localhost"}, "dial:boxx-app-stored-dev:3000"},
+		{[]string{"nurun.localhost"}, "dial:boxx-app-nurun-localhost-admin-blue:80"},
+	}
+	if got := summarize(c); !reflect.DeepEqual(got, want) {
+		t.Errorf("routes = %v\nwant %v", got, want)
+	}
+	// The group's root app is the second sub-route, after /admin.
+	srv := c.Apps.HTTP.Servers["srv0"]
+	sub := srv.Routes[2].Handle[0].Routes[1].Handle
+	if dial := sub[len(sub)-1].Upstreams[0].Dial; dial != "boxx-app-nurun-localhost-nurun-dev:3000" {
+		t.Errorf("group dev app dial = %s", dial)
 	}
 }
 

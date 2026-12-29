@@ -36,9 +36,10 @@ func Remove(ctx context.Context, slugRef string, keepData bool) error {
 			return nil
 		}
 		fullSlug := gslug + "-" + aslug
-		for _, color := range []string{"blue", "green"} {
+		for _, color := range AppColors {
 			_ = dockerx.Rm(ctx, "boxx-app-"+fullSlug+"-"+color)
 		}
+		_ = dockerx.RmVolume(ctx, DevModulesVolume(fullSlug))
 		if !keepData {
 			_ = dockerx.RmVolume(ctx, "boxx_storage_"+fullSlug)
 		}
@@ -61,12 +62,13 @@ func Remove(ctx context.Context, slugRef string, keepData bool) error {
 	}
 
 	if app, ok := s.Singles[slugRef]; ok {
-		for _, color := range []string{"blue", "green"} {
+		for _, color := range AppColors {
 			_ = dockerx.Rm(ctx, "boxx-app-"+slugRef+"-"+color)
 		}
 		if app.DB != nil {
 			_ = dockerx.Rm(ctx, app.DB.Container)
 		}
+		_ = dockerx.RmVolume(ctx, DevModulesVolume(slugRef))
 		if !keepData {
 			_ = dockerx.RmVolume(ctx, "boxx_storage_"+slugRef)
 			_ = dockerx.RmVolume(ctx, "boxx_db_"+slugRef)
@@ -79,9 +81,10 @@ func Remove(ctx context.Context, slugRef string, keepData bool) error {
 	if g, ok := s.Groups[slugRef]; ok {
 		for aslug := range g.Apps {
 			fullSlug := slugRef + "-" + aslug
-			for _, color := range []string{"blue", "green"} {
+			for _, color := range AppColors {
 				_ = dockerx.Rm(ctx, "boxx-app-"+fullSlug+"-"+color)
 			}
+			_ = dockerx.RmVolume(ctx, DevModulesVolume(fullSlug))
 			if !keepData {
 				_ = dockerx.RmVolume(ctx, "boxx_storage_"+fullSlug)
 			}

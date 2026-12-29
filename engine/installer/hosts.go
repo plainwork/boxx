@@ -7,6 +7,7 @@ import (
 
 	"github.com/plainwork/boxx/engine/caddy"
 	"github.com/plainwork/boxx/engine/hostnames"
+	"github.com/plainwork/boxx/engine/launcher"
 	"github.com/plainwork/boxx/engine/state"
 )
 
@@ -29,6 +30,11 @@ func PrepareHosts(s *state.State, primary string, aliases []state.Host, self hos
 		}
 		all = append(all, n)
 		out = append(out, state.Host{Name: n, Redirect: a.Redirect})
+	}
+	for _, n := range all {
+		if n == launcher.Hostname {
+			return "", nil, fmt.Errorf("%s is reserved for the boxx launcher", n)
+		}
 	}
 	if err := hostnames.CheckAvailable(s, all, self); err != nil {
 		return "", nil, err

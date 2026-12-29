@@ -27,6 +27,7 @@ type SingleSpec struct {
 	DBEngine string            // "" | "mysql" | "postgres"
 	Slug     string            // optional; derived from Image if empty
 	Env      map[string]string // optional; extra env vars injected into the container
+	Dev      *state.DevSpec    // set to install a dev app from a folder instead of Image
 }
 
 // Progress is a callback for surfacing step-by-step status to a TUI or CLI.
@@ -38,6 +39,9 @@ func noop(string, string) {}
 func InstallSingle(ctx context.Context, spec SingleSpec, progress Progress) (*state.Single, error) {
 	if progress == nil {
 		progress = noop
+	}
+	if spec.Dev != nil {
+		return installDevSingle(ctx, spec, progress)
 	}
 	if spec.Image == "" {
 		return nil, errors.New("image is required")

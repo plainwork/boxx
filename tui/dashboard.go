@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/plainwork/boxx/engine/dockerx"
 	"github.com/plainwork/boxx/engine/metrics"
 	"github.com/plainwork/boxx/engine/state"
@@ -19,6 +20,7 @@ type row struct {
 	path      string
 	color     string
 	container string // live container name for docker stats
+	dev       bool   // a dev app, running a folder instead of an image
 	// group membership (non-empty for group-app rows)
 	groupSlug string
 	groupHost string
@@ -51,6 +53,7 @@ func loadRows() []row {
 			hosts: state.HostNames(a.Hostname, a.Aliases),
 			color: a.LiveColor, container: container,
 			groupDB: a.DB,
+			dev:     a.Dev != nil,
 		})
 	}
 
@@ -72,6 +75,7 @@ func loadRows() []row {
 				hostname: g.Hostname, path: a.Path,
 				hosts: state.HostNames(g.Hostname, g.Aliases),
 				color: a.LiveColor, container: container,
+				dev:       a.Dev != nil,
 				groupSlug: g.Slug,
 				groupHost: g.Hostname,
 				groupDB:   g.DB,
@@ -98,6 +102,7 @@ type dashEntry struct {
 	groupSlug string
 	groupDB   *state.DB
 	apps      []row
+	dev       bool // a single dev app
 }
 
 // dashEntries derives the ordered list of selectable items from loaded rows.
@@ -118,7 +123,7 @@ func dashEntries(rows []row) []dashEntry {
 			// append app to the last entry (the group we just added or already have)
 			out[len(out)-1].apps = append(out[len(out)-1].apps, r)
 		} else {
-			out = append(out, dashEntry{name: r.slug, hostname: r.hostname, hosts: r.hosts, groupDB: r.groupDB})
+			out = append(out, dashEntry{name: r.slug, hostname: r.hostname, hosts: r.hosts, groupDB: r.groupDB, dev: r.dev})
 		}
 	}
 	return out
@@ -126,9 +131,138 @@ func dashEntries(rows []row) []dashEntry {
 
 func (r row) isGroup() bool { return r.groupSlug != "" }
 
-// renderDashboard fills exactly `height` lines at `width` columns.
-// inspectMap: per-entry map — true means show component list instead of stats.
-func renderDashboard(rows []row, cursor int, inGroup bool, innerCursor int, width, height int, hi dockerx.HostInfo, cs map[string]dockerx.ContainerStats, inspectMap map[string]bool, detailMap map[string]bool) string {
+// devTag marks a dev app in a group's app list.
+func devTag(dev bool) string {
+	if dev {
+		return " · dev"
+	}
+	return ""
+}
+
+// dashView is what the dashboard needs to draw itself.
+type dashView struct {
+	rows        []row
+	cursor      int
+	inGroup     bool
+	innerCursor int
+	width       int
+	hi          dockerx.HostInfo
+	cs          map[string]dockerx.ContainerStats
+	inspectMap  map[string]bool // per-entry: true = component list instead of stats
+	detailMap   map[string]bool
+}
+
+func (m model) dashView() dashView {
+	return dashView{m.rows, m.cursor, m.inGroup, m.innerCursor, m.width, m.hostInfo, m.containerStats, m.inspectMap, m.detailMap}
+}
+
+// renderDashboard fills exactly `height` lines at `width` columns. The stat
+// boxes stay put at the top; the app list below them shows the lines from
+// `scroll` on, with a count of the boxes cut off above and below.
+func renderDashboard(v dashView, scroll, height int) string {
+	header := dashHeader(v)
+	list, _ := dashList(v)
+	viewH := listHeight(height, len(header), list.len())
+	scroll = clampScroll(scroll, viewH, list.len())
+
+	lines := header
+	if viewH < list.len() {
+		above, below := cutOff(list, scroll, viewH)
+		if above > 0 {
+			lines[len(lines)-1] = moreLine("↑", above, "above", v.width)
+		}
+		lines = append(lines, list.lines[scroll:scroll+viewH]...)
+		lines = append(lines, moreLine("↓", below, "below", v.width))
+	} else {
+		lines = append(lines, list.lines...)
+	}
+
+	body := strings.Join(lines, "\n")
+	return lipgloss.NewStyle().Width(v.width).Height(height).MaxHeight(height).Render(body)
+}
+
+// dashListLines is the app list: one box per entry, and where each box sits.
+type dashListLines struct {
+	lines []string
+	boxes [][2]int // first and last line of each entry's box
+}
+
+func (l dashListLines) len() int { return len(l.lines) }
+
+// listHeight is how many list lines fit under the header. When the list
+// doesn't fit, one line is kept back for the "↓ N more" hint.
+func listHeight(height, headerH, listH int) int {
+	h := height - headerH
+	if listH > h {
+		h--
+	}
+	if h < 1 {
+		h = 1
+	}
+	return h
+}
+
+func clampScroll(scroll, viewH, listH int) int {
+	if max := listH - viewH; scroll > max {
+		scroll = max
+	}
+	if scroll < 0 {
+		scroll = 0
+	}
+	return scroll
+}
+
+// cutOff counts the boxes that are partly or wholly out of view.
+func cutOff(l dashListLines, scroll, viewH int) (above, below int) {
+	for _, b := range l.boxes {
+		if b[0] < scroll {
+			above++
+		}
+		if b[1] >= scroll+viewH {
+			below++
+		}
+	}
+	return above, below
+}
+
+func moreLine(arrow string, n int, where string, width int) string {
+	if n == 0 {
+		return ""
+	}
+	return centerLine(mutedStyle.Render(fmt.Sprintf("%s %d more %s", arrow, n, where)), width)
+}
+
+// followCursor returns the scroll offset that keeps the selection in view,
+// moving as little as it can from scroll: the whole selected box when it
+// fits, and inside a group the selected app's line.
+func followCursor(v dashView, scroll, height int) int {
+	header := dashHeader(v)
+	list, focus := dashList(v)
+	viewH := listHeight(height, len(header), list.len())
+	show := func(top, bot int) {
+		if bot-top+1 > viewH {
+			bot = top + viewH - 1
+		}
+		if top < scroll {
+			scroll = top
+		} else if bot >= scroll+viewH {
+			scroll = bot - viewH + 1
+		}
+	}
+	if v.cursor >= 0 && v.cursor < len(list.boxes) {
+		b := list.boxes[v.cursor]
+		show(b[0], b[1])
+	}
+	if focus[0] >= 0 {
+		show(focus[0], focus[1])
+	}
+	return clampScroll(scroll, viewH, list.len())
+}
+
+// dashHeader is the fixed part: a margin, the CPU/memory/disk boxes and the
+// gap above the list.
+func dashHeader(v dashView) []string {
+	width, hi, cs := v.width, v.hi, v.cs
 	const outerPad = 1
 	const gap = 2
 	boxW := (width - 2*outerPad - 2*gap) / 3
@@ -180,23 +314,48 @@ func renderDashboard(rows []row, cursor int, inGroup bool, innerCursor int, widt
 	for i := range l1 {
 		lines = append(lines, strings.Repeat(" ", outerPad)+l1[i]+sp+l2[i]+sp+l3[i])
 	}
+	return append(lines, "") // gap between stat boxes and list
+}
 
-	// app/group list
-	lines = append(lines, "") // gap between stat boxes and list
-	entries := dashEntries(rows)
-	for i, e := range entries {
+// dashList renders the app list. focus is the line range of the app selected
+// inside a group (with its inline stats), or {-1, -1}.
+func dashList(v dashView) (dashListLines, [2]int) {
+	const outerPad = 1
+	var l dashListLines
+	focus := [2]int{-1, -1}
+	pad := strings.Repeat(" ", outerPad)
+	for i, e := range dashEntries(v.rows) {
 		inner := -1
-		if inGroup && i == cursor {
-			inner = innerCursor
+		if v.inGroup && i == v.cursor {
+			inner = v.innerCursor
 		}
-		isStats := !inspectMap[e.name] && !e.isGroup
-		for _, l := range strings.Split(appListBox(e, i == cursor, inner, width-2*outerPad, isStats, cs, detailMap), "\n") {
-			lines = append(lines, strings.Repeat(" ", outerPad)+l)
+		isStats := !v.inspectMap[e.name] && !e.isGroup
+		box := strings.Split(appListBox(e, i == v.cursor, inner, v.width-2*outerPad, isStats, v.cs, v.detailMap), "\n")
+		top := len(l.lines)
+		if inner >= 0 {
+			focus = itemLines(box, top)
+		}
+		for _, line := range box {
+			l.lines = append(l.lines, pad+line)
+		}
+		l.boxes = append(l.boxes, [2]int{top, len(l.lines) - 1})
+	}
+	return l, focus
+}
+
+// itemLines finds the selected item in a group's box, the line with the
+// filled circle below the border, and any inline stats lines after it.
+func itemLines(box []string, offset int) [2]int {
+	for i := 1; i < len(box)-1; i++ {
+		if strings.Contains(box[i], "●") {
+			end := i
+			for end+1 < len(box)-1 && !strings.Contains(box[end+1], "○") && strings.Trim(ansi.Strip(box[end+1]), "│ ") != "" {
+				end++
+			}
+			return [2]int{offset + i, offset + end}
 		}
 	}
-
-	body := strings.Join(lines, "\n")
-	return lipgloss.NewStyle().Width(width).Height(height).Render(body)
+	return [2]int{-1, -1}
 }
 
 // statBarBox renders a labelled braille-bar box of the given width.
@@ -455,6 +614,9 @@ func appListBox(e dashEntry, selected bool, innerCursor int, width int, viewStat
 		topName += " (" + e.groupSlug + ")"
 	} else {
 		topName += " (" + e.name + ")"
+		if e.dev {
+			topName += " · dev"
+		}
 	}
 	nameRunes := len([]rune(topName))
 	dashCount := width - 5 - nameRunes
@@ -484,7 +646,7 @@ func appListBox(e dashEntry, selected bool, innerCursor int, width int, viewStat
 			appName := r.slug[strings.LastIndex(r.slug, "/")+1:]
 			items = append(items, item{
 				label: lipgloss.NewStyle().Foreground(colFg).Render(appName) +
-					"  " + mutedStyle.Render("("+r.path+")"),
+					"  " + mutedStyle.Render("("+r.path+")"+devTag(r.dev)),
 			})
 		}
 
@@ -504,7 +666,7 @@ func appListBox(e dashEntry, selected bool, innerCursor int, width int, viewStat
 					r := e.apps[i-dbOffset]
 					appName := r.slug[strings.LastIndex(r.slug, "/")+1:]
 					labelStr = lipgloss.NewStyle().Bold(true).Foreground(colFg).Render(appName) +
-						"  " + mutedStyle.Render("("+r.path+")")
+						"  " + mutedStyle.Render("("+r.path+")"+devTag(r.dev))
 				} else {
 					labelStr = it.label
 				}

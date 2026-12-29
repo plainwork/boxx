@@ -22,6 +22,9 @@ var deployCmd = &cobra.Command{
 launch the new container, wait for /up, atomically swap the proxy, then
 drain and remove the old container.
 
+A dev app (installed with --dev) is recreated in place instead: its container
+restarts with the current env, and its folder and node_modules are kept.
+
 For grouped apps use "<group>/<app>" form, e.g.:
   boxx deploy nurun-example-com/nurun-admin --image ghcr.io/acme/nurun-admin:v2`,
 	Args: cobra.ExactArgs(1),
