@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"text/tabwriter"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 var (
 	hostAddRedirect bool
 	hostRedirectOff bool
+	hostIPLogOff    bool
 )
 
 var hostCmd = &cobra.Command{
@@ -32,7 +35,8 @@ app can read the Host header to tell them apart.
 Examples:
   boxx host add blog www.example.com --redirect
   boxx host add saas '*.example.com'
-  boxx host primary blog example.com`,
+  boxx host primary blog example.com
+  boxx host ip-log blog --off`,
 }
 
 var hostLsCmd = &cobra.Command{
@@ -44,9 +48,19 @@ var hostLsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		noIP, err := installer.NoIPLogHosts(args[0])
+		if err != nil {
+			return err
+		}
+		ipLog := func(name string) string {
+			if slices.Contains(noIP, name) {
+				return "off"
+			}
+			return "on"
+		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "HOSTNAME\tROLE")
-		fmt.Fprintf(w, "%s\tprimary\n", primary)
+		fmt.Fprintln(w, "HOSTNAME\tROLE\tIP LOG")
+		fmt.Fprintf(w, "%s\tprimary\t%s\n", primary, ipLog(primary))
 		for _, h := range aliases {
 			role := "serves"
 			if h.Redirect {
@@ -55,7 +69,7 @@ var hostLsCmd = &cobra.Command{
 			if hostnames.IsWildcard(h.Name) {
 				role += " (wildcard)"
 			}
-			fmt.Fprintf(w, "%s\t%s\n", h.Name, role)
+			fmt.Fprintf(w, "%s\t%s\t%s\n", h.Name, role, ipLog(h.Name))
 		}
 		return w.Flush()
 	},
@@ -106,6 +120,37 @@ var hostRedirectCmd = &cobra.Command{
 		return runHostEdit(args[0], func(ctx context.Context) error {
 			return installer.SetRedirect(ctx, args[0], args[1], !hostRedirectOff)
 		}, nil)
+	},
+}
+
+var hostIPLogCmd = &cobra.Command{
+	Use:   "ip-log <app> [hostname]...",
+	Short: "Log visitors' IP addresses for a hostname (--off to leave them out)",
+	Long: `Choose, per hostname, whether the proxy's logs hold visitors' IP addresses.
+It's on unless you turn it off. With no hostname, it applies to all the app has.
+
+Off also leaves out what else could point to a person: the request headers
+(browser, referring page, forwarded addresses) and anything after the "?" in the
+address. The time, hostname, path, status and size are still logged.
+
+Examples:
+  boxx host ip-log blog --off               # every hostname of blog
+  boxx host ip-log blog go.example.com      # back on for one of them`,
+	Args: cobra.MinimumNArgs(1),
+	RunE: func(c *cobra.Command, args []string) error {
+		if err := runHostEdit(args[0], func(ctx context.Context) error {
+			return installer.SetIPLog(ctx, args[0], args[1:], !hostIPLogOff)
+		}, nil); err != nil {
+			return err
+		}
+		if hostIPLogOff {
+			fmt.Println("\n  note: lines logged before now still hold IP addresses. To delete every app's old")
+			fmt.Println("        logs (all sites are down for a few seconds):")
+			fmt.Printf("          docker rm -f %s\n", caddy.ProxyContainer)
+			fmt.Printf("          sudo sh -c 'rm -f \"%s\"/access*.log*'\n", filepath.Join(state.CaddyDataDir(), "logs"))
+			fmt.Println("          boxx proxy start")
+		}
+		return nil
 	},
 }
 
@@ -176,6 +221,7 @@ func hostsFromFlags(hosts, redirects []string) (string, []state.Host, error) {
 func init() {
 	hostAddCmd.Flags().BoolVar(&hostAddRedirect, "redirect", false, "redirect these hostnames to the primary instead of serving the app")
 	hostRedirectCmd.Flags().BoolVar(&hostRedirectOff, "off", false, "stop redirecting; serve the app on this hostname again")
-	hostCmd.AddCommand(hostLsCmd, hostAddCmd, hostRmCmd, hostPrimaryCmd, hostRedirectCmd)
+	hostIPLogCmd.Flags().BoolVar(&hostIPLogOff, "off", false, "leave visitors' IP addresses out of the logs")
+	hostCmd.AddCommand(hostLsCmd, hostAddCmd, hostRmCmd, hostPrimaryCmd, hostRedirectCmd, hostIPLogCmd)
 	rootCmd.AddCommand(hostCmd)
 }

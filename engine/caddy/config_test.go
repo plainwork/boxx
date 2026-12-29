@@ -323,3 +323,46 @@ func TestBuildConfigDuplicateHostGoesToFirstApp(t *testing.T) {
 		t.Errorf("routes = %v\nwant %v", got, want)
 	}
 }
+
+// With IP logging on everywhere the log settings are what they always were.
+func TestBuildConfigIPLogDefault(t *testing.T) {
+	s := &state.State{Singles: map[string]state.Single{"a": {Hostname: "a.com"}}}
+	cfg := BuildConfig(s)
+	logs := cfg["logging"].(map[string]any)["logs"].(map[string]any)
+	if len(logs) != 1 || logs["access"].(map[string]any)["exclude"] != nil {
+		t.Errorf("logs = %v, want only a plain access log", logs)
+	}
+	srv := cfg["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["srv0"].(map[string]any)
+	if got, want := srv["logs"], (map[string]any{"default_logger_name": "access"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("server logs = %v, want %v", got, want)
+	}
+}
+
+// One hostname with it off: the rest opt in by name, and anything else goes unnamed.
+func TestBuildConfigIPLogOffPerHost(t *testing.T) {
+	s := &state.State{
+		Singles: map[string]state.Single{
+			"codes": {Hostname: "codes.com", Aliases: []state.Host{{Name: "go.us"}, {Name: "www.codes.com", Redirect: true}}, NoIPLog: []string{"codes.com", "go.us"}},
+		},
+		Groups: map[string]state.Group{"g": {Hostname: "g.com", Aliases: []state.Host{{Name: "*.g.com"}}}},
+	}
+	cfg := BuildConfig(s)
+	srv := cfg["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["srv0"].(map[string]any)
+	want := map[string]any{
+		"default_logger_name": "noip",
+		"logger_names":        map[string]any{"www.codes.com": "access", "g.com": "access", "*.g.com": "access"},
+	}
+	if !reflect.DeepEqual(srv["logs"], want) {
+		t.Errorf("server logs = %v, want %v", srv["logs"], want)
+	}
+	logs := cfg["logging"].(map[string]any)["logs"].(map[string]any)
+	if got := logs["access"].(map[string]any)["exclude"]; !reflect.DeepEqual(got, []string{"http.log.access.noip"}) {
+		t.Errorf("access excludes %v", got)
+	}
+	fields := logs["access_noip"].(map[string]any)["encoder"].(map[string]any)["fields"].(map[string]any)
+	for _, f := range []string{"request>remote_ip", "request>client_ip", "request>headers", "request>uri"} {
+		if fields[f] == nil {
+			t.Errorf("%s isn't filtered", f)
+		}
+	}
+}

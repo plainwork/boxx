@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ type site struct {
 	primary  string
 	aliases  []state.Host
 	handlers []any
+	noIPLog  []string
 }
 
 // BuildConfig produces the full Caddy JSON config that reflects boxx state.
@@ -44,6 +46,7 @@ type site struct {
 //   - Public wildcards get certificates on demand, gated by the "ask" server
 //   - Local hostnames (.localhost, .test, …) get certificates from Caddy's
 //     internal CA, which is the mkcert root when the proxy has one mounted
+//   - Hostnames with IP logging off are logged without the visitor (logging.go)
 //
 // We always emit a complete config so /load is fully idempotent.
 func BuildConfig(s *state.State) map[string]any { return BuildConfigWith(s, Options{}) }
@@ -65,7 +68,7 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 	for _, slug := range sortedKeys(s.Singles) {
 		app := s.Singles[slug]
 		dial := containerName(slug, app.LiveColor) + ":" + strconv.Itoa(state.UpstreamPort(app.Dev))
-		sites = append(sites, site{app.Hostname, app.Aliases, []any{pathHandler("", dial)}})
+		sites = append(sites, site{app.Hostname, app.Aliases, []any{pathHandler("", dial)}, app.NoIPLog})
 	}
 
 	// Groups: sub-routes per app path, longest-prefix first.
@@ -82,7 +85,7 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 			dial := containerName(gslug+"-"+aslug, a.LiveColor) + ":" + strconv.Itoa(state.UpstreamPort(a.Dev))
 			handlers = append(handlers, pathHandler(a.Path, dial))
 		}
-		sites = append(sites, site{g.Hostname, g.Aliases, handlers})
+		sites = append(sites, site{g.Hostname, g.Aliases, handlers, g.NoIPLog})
 	}
 
 	routes := []any{}
@@ -96,6 +99,7 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 		routes = append(routes, hostRoute([]string{launcher.Hostname}, []any{launcherHandler()}))
 	}
 	onDemand := []string{}
+	ipHosts, anyNoIP := []string{}, false // hostnames that log IPs, and whether any doesn't
 	for _, st := range sites {
 		if st.primary == "" {
 			continue
@@ -107,6 +111,11 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 				continue
 			}
 			claimed[h.Name] = true
+			if slices.Contains(st.noIPLog, h.Name) {
+				anyNoIP = true
+			} else {
+				ipHosts = append(ipHosts, h.Name)
+			}
 			switch {
 			case IsLocalHostname(h.Name):
 				localHosts = append(localHosts, h.Name)
@@ -148,9 +157,7 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 			"listen":          []string{":443"},
 			"automatic_https": map[string]any{"disable": false},
 			"routes":          routes,
-			"logs": map[string]any{
-				"default_logger_name": "access",
-			},
+			"logs":            serverLogs(ipHosts, anyNoIP),
 		},
 	}
 	apps := map[string]any{
@@ -182,17 +189,7 @@ func BuildConfigWith(s *state.State, opts Options) map[string]any {
 			"listen": "0.0.0.0:2019",
 		},
 		"logging": map[string]any{
-			"logs": map[string]any{
-				"access": map[string]any{
-					"writer": map[string]any{
-						"output":   "file",
-						"filename": "/data/logs/access.log",
-					},
-					"encoder":  map[string]any{"format": "json"},
-					"include":  []string{"http.log.access"},
-					"level":    "INFO",
-				},
-			},
+			"logs": logSinks(anyNoIP),
 		},
 		"apps": apps,
 	}

@@ -52,6 +52,9 @@ boxx doctor
 Older versions keep serving each app's primary hostname, but ignore extra
 hostnames, and drop them from `state.json` the next time they save it.
 
+Versions before v0.5.0 also ignore and drop the `boxx host ip-log` setting, so
+visitors' IP addresses are logged again for every hostname.
+
 ## Releasing (maintainers)
 
 ```sh

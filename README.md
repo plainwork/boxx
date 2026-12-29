@@ -82,6 +82,19 @@ boxx host add <app> '*.example.com'
 - An exact hostname on another app (e.g. `api.example.com`) wins over the wildcard.
 - Needs Caddy v2.8+ in the proxy; `boxx doctor` checks this.
 
+**IP addresses in the logs.** The proxy logs every request, visitor's IP included. Turn
+that off per hostname (or press `i` on it under "hostnames" in the TUI):
+
+```sh
+boxx host ip-log <app> --off                 # every hostname of the app
+boxx host ip-log <app> go.example.com --off  # just one; without --off it's back on
+```
+
+Off also leaves out the request headers and anything after the `?` in the address. The
+time, hostname, path, status and size stay, so visit counts still work. `boxx host ls`
+shows each hostname's setting. New hostnames start with it on, and lines already logged
+aren't changed: the command prints how to delete them.
+
 ## Groups
 
 A group puts several apps behind one hostname, each on its own path prefix:

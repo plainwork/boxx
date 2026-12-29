@@ -3,6 +3,7 @@ package installer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/plainwork/boxx/engine/caddy"
@@ -159,10 +160,95 @@ func editHosts(ctx context.Context, ref string, fn func(string, []state.Host) (s
 		return err
 	}
 	setHosts(s, o, primary, aliases)
+	setNoIPLog(s, o, noIPLog(s, o))
 	if err := caddy.Apply(ctx, s); err != nil {
 		return fmt.Errorf("caddy apply: %w", err)
 	}
 	return state.Save(s)
+}
+
+// NoIPLogHosts returns the app's hostnames whose visitors' IPs aren't logged.
+func NoIPLogHosts(ref string) ([]string, error) {
+	s, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	o, err := HostOwner(s, ref)
+	if err != nil {
+		return nil, err
+	}
+	return noIPLog(s, o), nil
+}
+
+// SetIPLog turns logging visitors' IP addresses on or off for some of an
+// app's hostnames, or for all of them when names is empty.
+func SetIPLog(ctx context.Context, ref string, names []string, on bool) error {
+	s, err := state.Load()
+	if err != nil {
+		return err
+	}
+	o, err := HostOwner(s, ref)
+	if err != nil {
+		return err
+	}
+	if err := changeIPLog(s, o, names, on); err != nil {
+		return err
+	}
+	if err := caddy.Apply(ctx, s); err != nil {
+		return fmt.Errorf("caddy apply: %w", err)
+	}
+	return state.Save(s)
+}
+
+func changeIPLog(s *state.State, o hostnames.Owner, names []string, on bool) error {
+	own := state.HostNames(getHosts(s, o))
+	if len(names) == 0 {
+		names = own
+	}
+	off := slices.Clone(noIPLog(s, o))
+	for _, name := range names {
+		n, err := hostnames.Normalize(name)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(own, n) {
+			return fmt.Errorf("%s is not one of this app's hostnames", n)
+		}
+		off = slices.DeleteFunc(off, func(h string) bool { return h == n })
+		if !on {
+			off = append(off, n)
+		}
+	}
+	setNoIPLog(s, o, off)
+	return nil
+}
+
+func noIPLog(s *state.State, o hostnames.Owner) []string {
+	if o.Group {
+		return s.Groups[o.Slug].NoIPLog
+	}
+	return s.Singles[o.Slug].NoIPLog
+}
+
+// setNoIPLog keeps only names the app still has, so a hostname that moves to
+// another app and back starts from the default.
+func setNoIPLog(s *state.State, o hostnames.Owner, off []string) {
+	own := state.HostNames(getHosts(s, o))
+	kept := []string{}
+	for _, h := range own {
+		if slices.Contains(off, h) {
+			kept = append(kept, h)
+		}
+	}
+	if o.Group {
+		g := s.Groups[o.Slug]
+		g.NoIPLog = kept
+		s.Groups[o.Slug] = g
+		return
+	}
+	a := s.Singles[o.Slug]
+	a.NoIPLog = kept
+	s.Singles[o.Slug] = a
 }
 
 func getHosts(s *state.State, o hostnames.Owner) (string, []state.Host) {

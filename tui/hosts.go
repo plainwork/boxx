@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +20,8 @@ type hostsScreen struct {
 	ref     string
 	primary string
 	aliases []state.Host
-	cursor  int // 0 = primary, i = aliases[i-1]
+	noIP    []string // hostnames whose visitors' IPs aren't logged
+	cursor  int      // 0 = primary, i = aliases[i-1]
 	input   textinput.Model
 	adding  bool
 	busy    bool
@@ -46,6 +48,7 @@ func (h hostsScreen) reload() hostsScreen {
 		return h
 	}
 	h.primary, h.aliases = primary, aliases
+	h.noIP, _ = installer.NoIPLogHosts(h.ref)
 	if h.cursor > len(h.aliases) {
 		h.cursor = len(h.aliases)
 	}
@@ -150,6 +153,16 @@ func (m model) updateHosts(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return installer.SetRedirect(ctx, ref, sel.Name, !sel.Redirect)
 			})
 		}
+	case "i":
+		name := h.primary
+		if isAlias {
+			name = sel.Name
+		}
+		on := slices.Contains(h.noIP, name) // off now, so turn it on
+		h.busy = true
+		return m, hostsEditCmd(func(ctx context.Context) error {
+			return installer.SetIPLog(ctx, ref, []string{name}, on)
+		})
 	case "p":
 		if isAlias {
 			h.busy = true
@@ -163,7 +176,7 @@ func (m model) updateHosts(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func renderAppHostsModal(h hostsScreen, width, height int) string {
-	const modalW = 60
+	const modalW = 66
 	innerW := modalW - 2
 
 	title := "─ hostnames: " + h.ref + " "
@@ -184,6 +197,9 @@ func renderAppHostsModal(h hostsScreen, width, height int) string {
 	}
 
 	line := func(i int, name, role string) string {
+		if slices.Contains(h.noIP, name) {
+			role += " · no IP log"
+		}
 		dot := lipgloss.NewStyle().Foreground(colAccent).Render("○")
 		label := lipgloss.NewStyle().Foreground(colFg).Render(name)
 		if i == h.cursor && !h.adding {
@@ -231,6 +247,7 @@ func renderAppHostsModal(h hostsScreen, width, height int) string {
 			keyStyle.Render("d") + mutedStyle.Render(" remove") + "  " +
 			keyStyle.Render("r") + mutedStyle.Render(" redirect") + "  " +
 			keyStyle.Render("p") + mutedStyle.Render(" primary") + "  " +
+			keyStyle.Render("i") + mutedStyle.Render(" IP log") + "  " +
 			keyStyle.Render("esc") + mutedStyle.Render(" back")
 	}
 	rows = append(rows, bfn(hint), bot)

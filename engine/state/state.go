@@ -108,6 +108,7 @@ type Single struct {
 	Image        string            `json:"image"`
 	Hostname     string            `json:"hostname"`          // primary (canonical) hostname
 	Aliases      []Host            `json:"aliases,omitempty"` // extra hostnames
+	NoIPLog      []string          `json:"no_ip_log,omitempty"` // hostnames whose visitors' IPs stay out of the proxy's logs
 	LiveColor    string            `json:"live_color"` // "blue" | "green" | "dev"
 	Dev          *DevSpec          `json:"dev,omitempty"` // set for a dev app: runs a local folder instead of an image
 	DB           *DB               `json:"db,omitempty"`
@@ -122,6 +123,7 @@ type Group struct {
 	Slug     string                 `json:"slug"`
 	Hostname string                 `json:"hostname"`          // primary (canonical) hostname
 	Aliases  []Host                 `json:"aliases,omitempty"` // extra hostnames
+	NoIPLog  []string               `json:"no_ip_log,omitempty"` // hostnames whose visitors' IPs stay out of the proxy's logs
 	DB       *DB                    `json:"db,omitempty"`
 	Apps     map[string]GroupApp    `json:"apps"`
 }
