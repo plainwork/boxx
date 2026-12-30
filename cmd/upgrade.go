@@ -112,7 +112,9 @@ func runUpgrade() error {
 	}
 
 	fmt.Printf("  ✓ upgraded to %s at %s\n", tag, self)
-	release.ClearCache()
+	// This process still runs the old code, but the new version is what's
+	// installed now, so the exit notice in root.go must compare against it.
+	boxxVersion = tag
 
 	// Re-apply Caddy config with the NEW binary so proxy changes in this
 	// release take effect now; this process is still running the old code.
